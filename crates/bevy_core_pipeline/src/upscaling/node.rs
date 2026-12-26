@@ -30,13 +30,33 @@ impl ViewNode for UpscalingNode {
         (target, upscaling_target, camera): QueryItem<Self::ViewQuery>,
         world: &World,
     ) -> Result<(), NodeRunError> {
-        // The output attachment is marked only when a pass actually wrote it.
-        if target.needs_present()
-            && world
-                .get::<crate::direct_output::DirectOutput>(graph.view_entity())
-                .is_some()
+        let entity = graph.view_entity();
+        if world
+            .get::<crate::direct_output::DirectOutput>(entity)
+            .is_some()
         {
-            return Ok(());
+            if target.needs_present() {
+                return Ok(());
+            }
+            // An empty 2D phase deferred its clear to the HUD, but there
+            // were no UI draws either. Never blit a stale intermediate.
+            if let (Some(camera), Some(view)) = (
+                camera,
+                world.get::<bevy_render::view::ExtractedView>(entity),
+            ) {
+                if crate::direct_output::direct_ui(world, entity, camera, target, view) {
+                    let mut color = target.get_unsampled_color_attachment();
+                    color.view = target.out_texture_color_attachment(None).view;
+                    let _clear = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+                        label: Some("clear_empty_direct_output"),
+                        color_attachments: &[Some(color)],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    return Ok(());
+                }
+            }
         }
         let pipeline_cache = world.resource::<PipelineCache>();
         let blit_pipeline = world.resource::<BlitPipeline>();

@@ -44,6 +44,11 @@ impl ViewNode for MainTransparentPass2dNode {
 
         let direct =
             crate::direct_output::direct_ui(world, graph.view_entity(), camera, target, view);
+        // The first HUD draw will also clear the target. If the HUD is
+        // absent, the final output node performs the clear instead.
+        if direct && transparent_phase.items.is_empty() {
+            return Ok(());
+        }
         let diagnostics = render_context.diagnostic_recorder();
 
         let mut color = target.get_color_attachment();
