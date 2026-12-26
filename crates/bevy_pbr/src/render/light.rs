@@ -277,22 +277,40 @@ pub fn extract_ambient_light(
     commands.try_insert_batch(values);
 }
 
+// On macOS, one command buffer per cube face can stall during bursts
+// of point lights. Group one cube and the sun's cascades, but preserve
+// parallel encoding across larger groups. Skipping dormant faces alone
+// made the first active frames slower, so keep the two changes together.
+const SHADOW_BATCH_SIZE: usize = if cfg!(target_os = "macos") {
+    CUBE_MAP_FACES.len() + MAX_CASCADES_PER_LIGHT
+} else {
+    1
+};
+
 /// Retains at most one point light's six shadow views across a short gap.
 /// Another shadowed point light takes the slot immediately. Keeping the
 /// views avoids rebuilding them on every pulse in a burst.
-#[derive(Default)]
+#[derive(Resource, Default)]
 pub struct PointShadowSlot(Option<(Entity, u8)>);
 
 impl PointShadowSlot {
+    const KEEP_FRAMES: u8 = 24;
+
+    // The full count marks a light extracted on this frame. Only a
+    // retained light may skip rendering, even if a visible face is empty.
+    fn dormant(&self) -> Option<Entity> {
+        self.0
+            .and_then(|(id, remaining)| (remaining < Self::KEEP_FRAMES).then_some(id))
+    }
+
     fn update(&mut self, current: Option<Entity>) -> Option<Entity> {
-        const KEEP_FRAMES: u8 = 24;
         if let Some(entity) = current {
-            self.0 = Some((entity, KEEP_FRAMES));
+            self.0 = Some((entity, Self::KEEP_FRAMES));
             return None;
         }
         let (entity, remaining) = self.0?;
         self.0 = remaining.checked_sub(1).map(|left| (entity, left));
-        self.0.map(|(id, _)| id)
+        self.dormant()
     }
 }
 
@@ -303,7 +321,7 @@ pub fn extract_lights(
     global_visible_clusterable: Extract<Res<GlobalVisibleClusterableObjects>>,
     previous_lights: Query<Entity, With<ExtractedPointLight>>,
     mut stale: Local<EntityHashSet>,
-    mut point_shadow_slot: Local<PointShadowSlot>,
+    mut point_shadow_slot: ResMut<PointShadowSlot>,
     point_lights: Extract<
         Query<(
             Entity,
@@ -761,9 +779,10 @@ pub fn prepare_lights(
     directional_lights: Query<(Entity, &MainEntity, &ExtractedDirectionalLight)>,
     mut light_view_entities: Query<&mut LightViewEntities>,
     sorted_cameras: Res<SortedCameras>,
-    (gpu_preprocessing_support, decals): (
+    (gpu_preprocessing_support, decals, point_shadow_slot): (
         Res<GpuPreprocessingSupport>,
         Option<Res<RenderClusteredDecals>>,
+        Res<PointShadowSlot>,
     ),
 ) {
     let views_iter = views.iter();
@@ -1380,7 +1399,12 @@ pub fn prepare_lights(
                     commands.entity(view_light_entity).insert(NoIndirectDrawing);
                 }
 
-                view_lights.push(view_light_entity);
+                // Keep the six views and their phase storage ready for the
+                // next flash. A dormant cube has no shader consumers, so
+                // don't queue meshes, preprocess or clear its faces.
+                if SHADOW_BATCH_SIZE == 1 || point_shadow_slot.dormant() != Some(light_entity) {
+                    view_lights.push(view_light_entity);
+                }
 
                 if first {
                     // Subsequent views with the same light entity will reuse the same shadow map
@@ -2321,57 +2345,75 @@ impl ShadowPassNode {
         };
 
         if let Ok(view_lights) = self.main_view_query.get_manual(world, graph.view_entity()) {
-            for view_light_entity in view_lights.lights.iter().copied() {
-                let Ok((view_light, extracted_light_view, occlusion_culling)) =
-                    self.view_light_query.get_manual(world, view_light_entity)
-                else {
-                    continue;
-                };
+            for batch in view_lights.lights.chunks(SHADOW_BATCH_SIZE) {
+                let mut passes = smallvec::SmallVec::<[_; SHADOW_BATCH_SIZE]>::new();
+                for &view_light_entity in batch {
+                    let Ok((view_light, extracted_light_view, occlusion_culling)) =
+                        self.view_light_query.get_manual(world, view_light_entity)
+                    else {
+                        continue;
+                    };
 
-                // There's no need for a late shadow pass if the light isn't
-                // using occlusion culling.
-                if is_late && !occlusion_culling {
+                    // There's no need for a late shadow pass if the light isn't
+                    // using occlusion culling.
+                    if is_late && !occlusion_culling {
+                        continue;
+                    }
+
+                    let Some(shadow_phase) =
+                        shadow_render_phases.get(&extracted_light_view.retained_view_entity)
+                    else {
+                        continue;
+                    };
+
+                    // Resolve clear versus load here, in graph order, before
+                    // parallel recording of shared shadow attachments.
+                    let depth_stencil_attachment =
+                        Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
+                    passes.push((
+                        view_light_entity,
+                        view_light,
+                        shadow_phase,
+                        depth_stencil_attachment,
+                    ));
+                }
+                if passes.is_empty() {
                     continue;
                 }
-
-                let Some(shadow_phase) =
-                    shadow_render_phases.get(&extracted_light_view.retained_view_entity)
-                else {
-                    continue;
-                };
-
-                let depth_stencil_attachment =
-                    Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
-
                 let diagnostics = render_context.diagnostic_recorder();
                 render_context.add_command_buffer_generation_task(move |render_device| {
-                    #[cfg(feature = "trace")]
-                    let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
                     let mut command_encoder =
                         render_device.create_command_encoder(&CommandEncoderDescriptor {
                             label: Some("shadow_pass_command_encoder"),
                         });
 
-                    let render_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: Some(&view_light.pass_name),
-                        color_attachments: &[],
-                        depth_stencil_attachment,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-
-                    let mut render_pass = TrackedRenderPass::new(&render_device, render_pass);
-                    let pass_span =
-                        diagnostics.pass_span(&mut render_pass, view_light.pass_name.clone());
-
-                    if let Err(err) =
-                        shadow_phase.render(&mut render_pass, world, view_light_entity)
+                    for (view_light_entity, view_light, shadow_phase, depth_stencil_attachment) in
+                        passes
                     {
-                        error!("Error encountered while rendering the shadow phase {err:?}");
-                    }
+                        #[cfg(feature = "trace")]
+                        let _shadow_pass_span =
+                            info_span!("", "{}", view_light.pass_name).entered();
+                        let render_pass =
+                            command_encoder.begin_render_pass(&RenderPassDescriptor {
+                                label: Some(&view_light.pass_name),
+                                color_attachments: &[],
+                                depth_stencil_attachment,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                            });
 
-                    pass_span.end(&mut render_pass);
-                    drop(render_pass);
+                        let mut render_pass = TrackedRenderPass::new(&render_device, render_pass);
+                        let pass_span =
+                            diagnostics.pass_span(&mut render_pass, view_light.pass_name.clone());
+
+                        if let Err(err) =
+                            shadow_phase.render(&mut render_pass, world, view_light_entity)
+                        {
+                            error!("Error encountered while rendering the shadow phase {err:?}");
+                        }
+
+                        pass_span.end(&mut render_pass);
+                    }
                     command_encoder.finish()
                 });
             }
@@ -2407,6 +2449,7 @@ fn hidden_light_releases_shadow_views_without_despawning_the_synced_entity() {
     main.init_resource::<DirectionalLightShadowMap>();
     let mut render = World::new();
     render.insert_resource(main);
+    render.init_resource::<PointShadowSlot>();
     render.add_observer(add_light_view_entities);
     render.add_observer(extracted_light_removed);
     render.add_observer(remove_light_view_entities);
@@ -2464,7 +2507,12 @@ fn only_the_latest_point_shadow_survives_a_brief_gap() {
     assert_eq!(slot.update(None), None);
     assert_eq!(slot.update(Some(a)), None);
     assert_eq!(slot.update(None), Some(a));
+    assert_eq!(slot.dormant(), Some(a));
+    assert_eq!(slot.update(Some(a)), None);
+    assert_eq!(slot.dormant(), None);
+    assert_eq!(slot.update(None), Some(a));
     assert_eq!(slot.update(Some(b)), None);
+    assert_eq!(slot.dormant(), None);
     for _ in 0..24 {
         assert_eq!(slot.update(None), Some(b));
     }
