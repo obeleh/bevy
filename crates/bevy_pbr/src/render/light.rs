@@ -2463,6 +2463,9 @@ impl ShadowPassNode {
                         ) && let Some(view) = world.get::<ExtractedView>(view_light_entity)
                             && let Some(clip) = &view.clip_from_world
                             && let Some(fitted) = world.get::<Frustum>(view_light_entity)
+                            // The device can clamp the requested shadow resolution.
+                            // The receiver padding assumes the original texel size.
+                            && view.viewport.z == view_light.depth_attachment.view.texture().width()
                             && let Some([x, y, width, height]) =
                                 cascade_scissor(clip, fitted, view.viewport.z)
                         {
