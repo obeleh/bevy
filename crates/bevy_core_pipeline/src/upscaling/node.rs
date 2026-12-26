@@ -25,11 +25,19 @@ impl ViewNode for UpscalingNode {
 
     fn run(
         &self,
-        _graph: &mut RenderGraphContext,
+        graph: &mut RenderGraphContext,
         render_context: &mut RenderContext,
         (target, upscaling_target, camera): QueryItem<Self::ViewQuery>,
         world: &World,
     ) -> Result<(), NodeRunError> {
+        // The output attachment is marked only when a pass actually wrote it.
+        if target.needs_present()
+            && world
+                .get::<crate::direct_output::DirectOutput>(graph.view_entity())
+                .is_some()
+        {
+            return Ok(());
+        }
         let pipeline_cache = world.resource::<PipelineCache>();
         let blit_pipeline = world.resource::<BlitPipeline>();
         let clear_color_global = world.resource::<ClearColor>();

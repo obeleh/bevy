@@ -8,7 +8,7 @@ use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     render_graph::{NodeRunError, RenderGraphContext, ViewNode},
-    render_phase::{TrackedRenderPass, ViewBinnedRenderPhases},
+    render_phase::{TrackedRenderPass, ViewBinnedRenderPhases, ViewSortedRenderPhases},
     render_resource::{CommandEncoderDescriptor, PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::RenderContext,
     view::{ExtractedView, ViewDepthTexture, ViewTarget, ViewUniformOffset},
@@ -67,8 +67,28 @@ impl ViewNode for MainOpaquePass3dNode {
 
         let diagnostics = render_context.diagnostic_recorder();
 
-        let color_attachments = [Some(target.get_color_attachment())];
-        let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+        let mut color = target.get_color_attachment();
+        let mut store_depth = StoreOp::Store;
+        let transparent = if crate::direct_output::resolve_world(
+            world,
+            graph.view_entity(),
+            camera,
+            target,
+            extracted_view,
+        ) {
+            // Resolve once after all color draws. Neither multisample surface
+            // has a later reader on this path.
+            color.ops.store = StoreOp::Discard;
+            color.resolve_target = Some(target.out_texture_color_attachment(None).view);
+            store_depth = StoreOp::Discard;
+            world
+                .resource::<ViewSortedRenderPhases<super::Transparent3d>>()
+                .get(&extracted_view.retained_view_entity)
+        } else {
+            None
+        };
+        let color_attachments = [Some(color)];
+        let depth_stencil_attachment = Some(depth.get_attachment(store_depth));
 
         let view_entity = graph.view_entity();
         render_context.add_command_buffer_generation_task(move |render_device| {
@@ -132,6 +152,13 @@ impl ViewNode for MainOpaquePass3dNode {
                 }
             }
 
+            if let Some(phase) = transparent {
+                if !phase.items.is_empty() {
+                    if let Err(err) = phase.render(&mut render_pass, world, view_entity) {
+                        error!("Combined transparent draw failed {err:?}");
+                    }
+                }
+            }
             pass_span.end(&mut render_pass);
             drop(render_pass);
             command_encoder.finish()

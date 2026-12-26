@@ -10,6 +10,7 @@ pub mod blit;
 pub mod core_2d;
 pub mod core_3d;
 pub mod deferred;
+pub mod direct_output;
 pub mod experimental;
 pub mod fullscreen_material;
 pub mod oit;
@@ -41,6 +42,9 @@ impl Plugin for CorePipelinePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "fullscreen_vertex_shader/fullscreen.wgsl");
 
+        app.add_plugins(bevy_render::extract_component::ExtractComponentPlugin::<
+            direct_output::DirectOutput,
+        >::default());
         app.add_plugins((Core2dPlugin, Core3dPlugin, CopyDeferredLightingIdPlugin))
             .add_plugins((
                 BlitPlugin,

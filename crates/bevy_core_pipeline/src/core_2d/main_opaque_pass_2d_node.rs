@@ -41,6 +41,9 @@ impl ViewNode for MainOpaquePass2dNode {
             return Ok(());
         };
 
+        if crate::direct_output::direct_ui(world, graph.view_entity(), camera, target, view) {
+            return Ok(());
+        }
         let diagnostics = render_context.diagnostic_recorder();
 
         let color_attachments = [Some(target.get_color_attachment())];

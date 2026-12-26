@@ -35,6 +35,9 @@ impl ViewNode for MainTransparentPass3dNode {
         world: &World,
     ) -> Result<(), NodeRunError> {
         let view_entity = graph.view_entity();
+        if crate::direct_output::resolve_world(world, view_entity, camera, target, view) {
+            return Ok(());
+        }
 
         let Some(transparent_phases) =
             world.get_resource::<ViewSortedRenderPhases<Transparent3d>>()
