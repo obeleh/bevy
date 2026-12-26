@@ -277,6 +277,25 @@ pub fn extract_ambient_light(
     commands.try_insert_batch(values);
 }
 
+/// Retains at most one point light's six shadow views across a short gap.
+/// Another shadowed point light takes the slot immediately. Keeping the
+/// views avoids rebuilding them on every pulse in a burst.
+#[derive(Default)]
+pub struct PointShadowSlot(Option<(Entity, u8)>);
+
+impl PointShadowSlot {
+    fn update(&mut self, current: Option<Entity>) -> Option<Entity> {
+        const KEEP_FRAMES: u8 = 24;
+        if let Some(entity) = current {
+            self.0 = Some((entity, KEEP_FRAMES));
+            return None;
+        }
+        let (entity, remaining) = self.0?;
+        self.0 = remaining.checked_sub(1).map(|left| (entity, left));
+        self.0.map(|(id, _)| id)
+    }
+}
+
 pub fn extract_lights(
     mut commands: Commands,
     point_light_shadow_map: Extract<Res<PointLightShadowMap>>,
@@ -284,6 +303,7 @@ pub fn extract_lights(
     global_visible_clusterable: Extract<Res<GlobalVisibleClusterableObjects>>,
     previous_lights: Query<Entity, With<ExtractedPointLight>>,
     mut stale: Local<EntityHashSet>,
+    mut point_shadow_slot: Local<PointShadowSlot>,
     point_lights: Extract<
         Query<(
             Entity,
@@ -341,9 +361,8 @@ pub fn extract_lights(
         commands.insert_resource(directional_light_shadow_map.clone());
     }
 
-    // A synchronized light can remain alive while hidden or outside all
-    // clusters. Clearing just its casters still schedules a shadow pass
-    // for a spot light and six for a point light in prepare_lights.
+    // A light can remain synced after leaving all clusters. Remember the
+    // old lights and cancel removal for each one extracted this frame.
     stale.extend(previous_lights.iter());
 
     // This is the point light shadow map texel size for one face of the cube as a distance of 1.0
@@ -417,6 +436,11 @@ pub fn extract_lights(
             ),
         ));
     }
+    let keep = point_shadow_slot.update(
+        point_lights_values
+            .iter()
+            .find_map(|(entity, (light, ..))| light.shadows_enabled.then_some(*entity)),
+    );
     *previous_point_lights_len = point_lights_values.len();
     commands.try_insert_batch(point_lights_values);
 
@@ -485,6 +509,14 @@ pub fn extract_lights(
     commands.try_insert_batch(spot_lights_values);
 
     for entity in stale.drain() {
+        if keep == Some(entity) {
+            // Absent from all clusters, so the light cannot illuminate a
+            // fragment. Retain the cube views but never draw old casters.
+            commands
+                .entity(entity)
+                .try_insert(RenderCubemapVisibleEntities::default());
+            continue;
+        }
         commands.entity(entity).try_remove::<(
             ExtractedPointLight,
             RenderCubemapVisibleEntities,
@@ -2421,4 +2453,20 @@ fn hidden_light_releases_shadow_views_without_despawning_the_synced_entity() {
         assert!(!synced.contains::<RenderCubemapVisibleEntities>());
         assert!(render.get_entity(shadow).is_err());
     }
+}
+
+#[test]
+fn only_the_latest_point_shadow_survives_a_brief_gap() {
+    let mut world = World::new();
+    let a = world.spawn_empty().id();
+    let b = world.spawn_empty().id();
+    let mut slot = PointShadowSlot::default();
+    assert_eq!(slot.update(None), None);
+    assert_eq!(slot.update(Some(a)), None);
+    assert_eq!(slot.update(None), Some(a));
+    assert_eq!(slot.update(Some(b)), None);
+    for _ in 0..24 {
+        assert_eq!(slot.update(None), Some(b));
+    }
+    assert_eq!(slot.update(None), None);
 }
