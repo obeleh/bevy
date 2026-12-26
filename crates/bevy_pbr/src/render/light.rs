@@ -282,17 +282,8 @@ pub fn extract_lights(
     point_light_shadow_map: Extract<Res<PointLightShadowMap>>,
     directional_light_shadow_map: Extract<Res<DirectionalLightShadowMap>>,
     global_visible_clusterable: Extract<Res<GlobalVisibleClusterableObjects>>,
-    previous_point_lights: Query<
-        Entity,
-        (
-            With<RenderCubemapVisibleEntities>,
-            With<ExtractedPointLight>,
-        ),
-    >,
-    previous_spot_lights: Query<
-        Entity,
-        (With<RenderVisibleMeshEntities>, With<ExtractedPointLight>),
-    >,
+    previous_lights: Query<Entity, With<ExtractedPointLight>>,
+    mut stale: Local<EntityHashSet>,
     point_lights: Extract<
         Query<(
             Entity,
@@ -350,20 +341,10 @@ pub fn extract_lights(
         commands.insert_resource(directional_light_shadow_map.clone());
     }
 
-    // Clear previous visible entities for all point/spot lights as they might not be in the
-    // `global_visible_clusterable` list anymore.
-    commands.try_insert_batch(
-        previous_point_lights
-            .iter()
-            .map(|render_entity| (render_entity, RenderCubemapVisibleEntities::default()))
-            .collect::<Vec<_>>(),
-    );
-    commands.try_insert_batch(
-        previous_spot_lights
-            .iter()
-            .map(|render_entity| (render_entity, RenderVisibleMeshEntities::default()))
-            .collect::<Vec<_>>(),
-    );
+    // A synchronized light can remain alive while hidden or outside all
+    // clusters. Clearing just its casters still schedules a shadow pass
+    // for a spot light and six for a point light in prepare_lights.
+    stale.extend(previous_lights.iter());
 
     // This is the point light shadow map texel size for one face of the cube as a distance of 1.0
     // world unit from the light.
@@ -425,6 +406,7 @@ pub fn extract_lights(
             #[cfg(not(feature = "experimental_pbr_pcss"))]
             soft_shadows_enabled: false,
         };
+        stale.remove(&render_entity);
         point_lights_values.push((
             render_entity,
             (
@@ -460,6 +442,7 @@ pub fn extract_lights(
             let texel_size =
                 2.0 * ops::tan(spot_light.outer_angle) / directional_light_shadow_map.size as f32;
 
+            stale.remove(&render_entity);
             spot_lights_values.push((
                 render_entity,
                 (
@@ -500,6 +483,14 @@ pub fn extract_lights(
     }
     *previous_spot_lights_len = spot_lights_values.len();
     commands.try_insert_batch(spot_lights_values);
+
+    for entity in stale.drain() {
+        commands.entity(entity).try_remove::<(
+            ExtractedPointLight,
+            RenderCubemapVisibleEntities,
+            RenderVisibleMeshEntities,
+        )>();
+    }
 
     for (
         main_entity,
@@ -2370,5 +2361,64 @@ fn point_or_spot_light_to_clusterable(point_light: &ExtractedPointLight) -> Clus
             shadows_enabled: point_light.shadows_enabled,
             volumetric: point_light.volumetric,
         },
+    }
+}
+
+#[test]
+fn hidden_light_releases_shadow_views_without_despawning_the_synced_entity() {
+    use bevy_ecs::system::RunSystemOnce;
+    use bevy_render::MainWorld;
+
+    let mut main = MainWorld::default();
+    main.init_resource::<GlobalVisibleClusterableObjects>();
+    main.init_resource::<PointLightShadowMap>();
+    main.init_resource::<DirectionalLightShadowMap>();
+    let mut render = World::new();
+    render.insert_resource(main);
+    render.add_observer(add_light_view_entities);
+    render.add_observer(extracted_light_removed);
+    render.add_observer(remove_light_view_entities);
+
+    // Reproduce a still-synced flash whose last visible frame had a shadow map.
+    let camera = render.spawn_empty().id();
+    for spot in [false, true] {
+        let light = render
+            .spawn(ExtractedPointLight {
+                color: LinearRgba::WHITE,
+                intensity: 1.0,
+                range: 5.5,
+                radius: 0.0,
+                transform: GlobalTransform::IDENTITY,
+                shadows_enabled: true,
+                shadow_depth_bias: 0.0,
+                shadow_normal_bias: 0.0,
+                shadow_map_near_z: 0.1,
+                spot_light_angles: spot.then_some((0.2, 0.4)),
+                volumetric: false,
+                soft_shadows_enabled: false,
+                affects_lightmapped_mesh_diffuse: false,
+            })
+            .id();
+        if spot {
+            render
+                .entity_mut(light)
+                .insert(RenderVisibleMeshEntities::default());
+        } else {
+            render
+                .entity_mut(light)
+                .insert(RenderCubemapVisibleEntities::default());
+        }
+        let shadow = render.spawn_empty().id();
+        render
+            .get_mut::<LightViewEntities>(light)
+            .unwrap()
+            .insert(camera, vec![shadow]);
+        render.run_system_once(extract_lights).unwrap();
+        let synced = render.entity(light);
+        assert!(!synced.contains::<ExtractedPointLight>());
+        assert!(!synced.contains::<LightViewEntities>());
+        assert!(!synced.contains::<RenderVisibleMeshEntities>());
+        assert!(!synced.contains::<RenderCubemapVisibleEntities>());
+        assert!(render.get_entity(shadow).is_err());
     }
 }
