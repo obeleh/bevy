@@ -2322,6 +2322,57 @@ impl Node for LateShadowPassNode {
     }
 }
 
+// First Contact tightens the four sides of CascadesFrusta around the
+// receivers (including overlap, normal bias, filter and motion margins).
+// A caster crossing the fitted volume can still rasterize the entire
+// attachment. Restrict its fragments without changing the shadow transform,
+// texel density, depth clear or the range of casters along each light ray.
+fn cascade_scissor(clip: &Mat4, fitted: &Frustum, size: u32) -> Option<[u32; 4]> {
+    if clip.row(3) != Vec4::W {
+        return None;
+    }
+    let full = Frustum::from_clip_from_world(clip);
+    let mut inset = [0; 4];
+    for (i, pixels) in inset.iter_mut().enumerate() {
+        let original = &full.half_spaces[i];
+        let plane = &fitted.half_spaces[i];
+        // Only parallel, inward translations describe a safe crop.
+        if !original.normal().abs_diff_eq(plane.normal(), 1e-6) {
+            return None;
+        }
+        let distance = original.d() - plane.d();
+        if !distance.is_finite() || distance < 0. {
+            return None;
+        }
+        // Orthographic rows convert world distances to NDC. Round
+        // outwards and keep four extra texels for numerical error.
+        let scale = clip.row(i / 2).truncate().length() * (size as f32 * 0.5);
+        *pixels = ((distance * scale) as u32).saturating_sub(4);
+    }
+    // NDC bottom/top become high/low Y in the texture.
+    let [left, right, bottom, top] = inset;
+    let width = size.checked_sub(left)?.checked_sub(right)?;
+    let height = size.checked_sub(top)?.checked_sub(bottom)?;
+    (width > 0 && height > 0 && (width < size || height < size))
+        .then_some([left, top, width, height])
+}
+
+#[test]
+fn cascade_scissor_keeps_filter_border_and_inverts_texture_y() {
+    let clip = Mat4::IDENTITY;
+    let mut fitted = Frustum::from_clip_from_world(&clip);
+    assert_eq!(cascade_scissor(&clip, &fitted, 256), None);
+    fitted.half_spaces[0] = HalfSpace::new(Vec3::X.extend(0.75));
+    fitted.half_spaces[2] = HalfSpace::new(Vec3::Y.extend(0.875));
+    fitted.half_spaces[3] = HalfSpace::new(Vec3::NEG_Y.extend(0.5));
+    assert_eq!(
+        cascade_scissor(&clip, &fitted, 256),
+        Some([28, 60, 228, 184])
+    );
+    fitted.half_spaces[0] = HalfSpace::new(Vec3::Z.extend(0.75));
+    assert_eq!(cascade_scissor(&clip, &fitted, 256), None);
+}
+
 impl ShadowPassNode {
     fn update(&mut self, world: &mut World) {
         self.main_view_query.update_archetypes(world);
@@ -2405,6 +2456,18 @@ impl ShadowPassNode {
                         let mut render_pass = TrackedRenderPass::new(&render_device, render_pass);
                         let pass_span =
                             diagnostics.pass_span(&mut render_pass, view_light.pass_name.clone());
+
+                        if matches!(
+                            world.get::<LightEntity>(view_light_entity),
+                            Some(LightEntity::Directional { .. })
+                        ) && let Some(view) = world.get::<ExtractedView>(view_light_entity)
+                            && let Some(clip) = &view.clip_from_world
+                            && let Some(fitted) = world.get::<Frustum>(view_light_entity)
+                            && let Some([x, y, width, height]) =
+                                cascade_scissor(clip, fitted, view.viewport.z)
+                        {
+                            render_pass.set_scissor_rect(x, y, width, height);
+                        }
 
                         if let Err(err) =
                             shadow_phase.render(&mut render_pass, world, view_light_entity)
