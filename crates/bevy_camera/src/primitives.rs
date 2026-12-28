@@ -281,9 +281,15 @@ impl Frustum {
             {
                 continue;
             }
+            // The projected radius is nonnegative. Only centers on or outside
+            // this plane need the three axis projections and the extent dot product.
+            let distance = half_space.normal_d().dot(aabb_center_world);
+            if distance > 0.0 {
+                continue;
+            }
             let p_normal = half_space.normal();
             let relative_radius = aabb.relative_radius(&p_normal, &world_from_local.matrix3);
-            if half_space.normal_d().dot(aabb_center_world) + relative_radius <= 0.0 {
+            if distance + relative_radius <= 0.0 {
                 return false;
             }
         }
@@ -825,6 +831,27 @@ mod tests {
             let identity = aabb.is_in_half_space_identity(&half_space);
             assert_eq!(general, identity,);
         }
+    }
+
+    #[test]
+    fn intersects_obb_keeps_strict_plane_boundary() {
+        let frustum = Frustum(ViewFrustum {
+            half_spaces: [HalfSpace::new(Vec4::X); 6],
+        };
+        let mut aabb = Aabb {
+            center: Vec3A::ZERO,
+            half_extents: Vec3A::ZERO,
+        };
+        let intersects =
+            |bounds: &Aabb| frustum.intersects_obb(bounds, &Affine3A::IDENTITY, true, true);
+        assert!(!intersects(&aabb));
+        aabb.center.x = f32::EPSILON;
+        assert!(intersects(&aabb));
+        aabb.center.x = -1.0;
+        aabb.half_extents.x = 1.0;
+        assert!(!intersects(&aabb));
+        aabb.half_extents.x += f32::EPSILON;
+        assert!(intersects(&aabb));
     }
 
     #[test]
