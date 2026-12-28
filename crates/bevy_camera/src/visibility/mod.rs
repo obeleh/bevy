@@ -658,11 +658,9 @@ pub fn check_visibility(
                 if !no_frustum_culling
                     && !no_cpu_culling
                     && let Some(model_aabb) = maybe_model_aabb
-                {
-                    if !frustum.intersects_camera_bounds(model_aabb, &transform.affine()) {
+                    && !frustum.intersects_camera_bounds(model_aabb, &transform.affine()) {
                         return;
                     }
-                }
 
                 view_visibility.set_visible();
 
