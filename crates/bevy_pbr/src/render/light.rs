@@ -2934,6 +2934,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         view_light,
         extracted_light_view,
         occlusion_culling,
+        None,
         world,
         &shadow_render_phases,
         &mut ctx,
@@ -2953,6 +2954,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         Has<PreprocessBindGroups>,
         Has<SkipGpuPreprocess>,
         Has<NoIndirectDrawing>,
+        Option<(&LightEntity, &Frustum)>,
     )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
@@ -2976,6 +2978,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             has_preprocess_bind_groups,
             has_skip_gpu_preprocess,
             has_no_indirect_drawing,
+            light_and_frustum,
         )) = view_light_query.get(view_light_entity)
         else {
             continue;
@@ -3010,12 +3013,20 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             );
         }
 
+        let scissor = match light_and_frustum {
+            Some((LightEntity::Directional { .. }, fitted)) => {
+                directional_scissor(view_light, extracted_light_view, fitted)
+            }
+            _ => None,
+        };
+
         // Draw the shadow map.
         view_shadow_pass::<IS_LATE>(
             view_light_entity,
             view_light,
             extracted_light_view,
             occlusion_culling,
+            scissor,
             world,
             &shadow_render_phases,
             &mut ctx,
@@ -3031,6 +3042,7 @@ fn view_shadow_pass<const IS_LATE: bool>(
     view_light: &ShadowView,
     extracted_light_view: &ExtractedView,
     occlusion_culling: bool,
+    scissor: Option<[u32; 4]>,
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     ctx: &mut RenderContext,
@@ -3058,9 +3070,84 @@ fn view_shadow_pass<const IS_LATE: bool>(
         multiview_mask: None,
     });
 
+    if let Some([x, y, width, height]) = scissor {
+        render_pass.set_scissor_rect(x, y, width, height);
+    }
+
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
     }
+}
+
+/// Returns the scissor rectangle for a directional cascade whose fitted
+/// frustum is tighter than its projection, if any.
+fn directional_scissor(
+    view_light: &ShadowView,
+    view: &ExtractedView,
+    fitted: &Frustum,
+) -> Option<[u32; 4]> {
+    let clip = view.clip_from_world.as_ref()?;
+    // The device can clamp the requested shadow resolution.
+    // The receiver padding assumes the original texel size.
+    let depth_view = view_light
+        .depth_attachment
+        .depth_stencil_views
+        .depth_only_view()?;
+    if view.viewport.z != depth_view.texture().width() {
+        return None;
+    }
+    cascade_scissor(clip, fitted, view.viewport.z)
+}
+
+// First Contact tightens the four sides of CascadesFrusta around the
+// receivers (including overlap, normal bias, filter and motion margins).
+// A caster crossing the fitted volume can still rasterize the entire
+// attachment. Restrict its fragments without changing the shadow transform,
+// texel density, depth clear or the range of casters along each light ray.
+fn cascade_scissor(clip: &Mat4, fitted: &Frustum, size: u32) -> Option<[u32; 4]> {
+    if clip.row(3) != Vec4::W {
+        return None;
+    }
+    let full = ViewFrustum::from_clip_from_world(clip);
+    let mut inset = [0; 4];
+    for (i, pixels) in inset.iter_mut().enumerate() {
+        let original = &full.half_spaces[i];
+        let plane = &fitted.half_spaces[i];
+        // Only parallel, inward translations describe a safe crop.
+        if !original.normal().abs_diff_eq(plane.normal(), 1e-6) {
+            return None;
+        }
+        let distance = original.d() - plane.d();
+        if !distance.is_finite() || distance < 0. {
+            return None;
+        }
+        // Orthographic rows convert world distances to NDC. Round
+        // outwards and keep four extra texels for numerical error.
+        let scale = clip.row(i / 2).truncate().length() * (size as f32 * 0.5);
+        *pixels = ((distance * scale) as u32).saturating_sub(4);
+    }
+    // NDC bottom/top become high/low Y in the texture.
+    let [left, right, bottom, top] = inset;
+    let width = size.checked_sub(left)?.checked_sub(right)?;
+    let height = size.checked_sub(top)?.checked_sub(bottom)?;
+    (width > 0 && height > 0 && (width < size || height < size))
+        .then_some([left, top, width, height])
+}
+
+#[test]
+fn cascade_scissor_keeps_filter_border_and_inverts_texture_y() {
+    let clip = Mat4::IDENTITY;
+    let mut fitted = Frustum(ViewFrustum::from_clip_from_world(&clip));
+    assert_eq!(cascade_scissor(&clip, &fitted, 256), None);
+    fitted.half_spaces[0] = HalfSpace::new(Vec3::X.extend(0.75));
+    fitted.half_spaces[2] = HalfSpace::new(Vec3::Y.extend(0.875));
+    fitted.half_spaces[3] = HalfSpace::new(Vec3::NEG_Y.extend(0.5));
+    assert_eq!(
+        cascade_scissor(&clip, &fitted, 256),
+        Some([28, 60, 228, 184])
+    );
+    fitted.half_spaces[0] = HalfSpace::new(Vec3::Z.extend(0.75));
+    assert_eq!(cascade_scissor(&clip, &fitted, 256), None);
 }
 
 /// Creates the [`ClusterableObjectType`] data for a point or spot light.
