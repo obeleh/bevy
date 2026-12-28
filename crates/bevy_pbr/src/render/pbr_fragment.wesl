@@ -68,7 +68,8 @@ fn pbr_input_from_vertex_output(
 
 /// Prepare a full PbrInput by sampling all textures to resolve
 /// the material members
-fn pbr_input_from_standard_material(
+fn sample_standard_material(
+    tile_offset: vec2<f32>,
     in: VertexOutput,
     is_front: bool,
 ) -> pbr_types::PbrInput {
@@ -155,6 +156,16 @@ pbr_input.material.uv_transform = uv_transform;
 @elif(VERTEX_UVS_B && VERTEX_TANGENTS)
     let parallax_uv_b_ddy = dpdy(uv_b);
 
+// Different lanes may select different lattice vertices. Differentiate
+// before translation so triangle boundaries never select a coarser mip.
+@if(STOCHASTIC_TILING && VERTEX_UVS_A && !MESHLET_MESH_MATERIAL_PASS) {
+    let tile_dx = dpdx(uv) * exp2(bias.mip_bias);
+    let tile_dy = dpdy(uv) * exp2(bias.mip_bias);
+}
+@if(STOCHASTIC_TILING && VERTEX_UVS_A) {
+    uv += tile_offset;
+}
+
 @if(VERTEX_UVS && VERTEX_TANGENTS)
     if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_DEPTH_MAP_BIT) != 0u) {
         let V = pbr_input.V;
@@ -229,6 +240,8 @@ pbr_input.material.uv_transform = uv_transform;
         let coords = uv;
         @if(MESHLET_MESH_MATERIAL_PASS)
         pbr_input.material.base_color *= textureSampleGrad(texture, sampler_, coords, bias.ddx_uv, bias.ddy_uv);
+        @elif(STOCHASTIC_TILING && VERTEX_UVS_A)
+        pbr_input.material.base_color *= textureSampleGrad(texture, sampler_, coords, tile_dx, tile_dy);
         @else
         pbr_input.material.base_color *= textureSampleBias(texture, sampler_, coords, bias.mip_bias);
 
@@ -377,6 +390,8 @@ pbr_input.material.uv_transform = uv_transform;
             let coords = uv;
             @if(MESHLET_MESH_MATERIAL_PASS)
             let metallic_roughness = textureSampleGrad(texture, sampler_, coords, bias.ddx_uv, bias.ddy_uv);
+            @elif(STOCHASTIC_TILING && VERTEX_UVS_A)
+            let metallic_roughness = textureSampleGrad(texture, sampler_, coords, tile_dx, tile_dy);
             @else
             let metallic_roughness = textureSampleBias(texture, sampler_, coords, bias.mip_bias);
             if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_RG_BIT) != 0u) {
@@ -595,6 +610,8 @@ pbr_input.material.uv_transform = uv_transform;
         let coords = uv;
         @if(MESHLET_MESH_MATERIAL_PASS)
         let Nt = textureSampleGrad(texture, sampler_, coords, bias.ddx_uv, bias.ddy_uv).rgb;
+        @elif(STOCHASTIC_TILING && VERTEX_UVS_A)
+        let Nt = textureSampleGrad(texture, sampler_, coords, tile_dx, tile_dy).rgb;
         @else
         let Nt = textureSampleBias(texture, sampler_, coords, bias.mip_bias).rgb;
 
@@ -714,4 +731,45 @@ pbr_input.material.uv_transform = uv_transform;
     }
 
     return pbr_input;
+}
+
+fn tile_hash(cell: vec2<f32>) -> vec3<f32> {
+    var p = fract(cell.xyx * vec3(0.1031, 0.1030, 0.0973));
+    p += vec3(dot(p, p.yzx + vec3(33.33)));
+    return fract((p.xxy + p.yxx) * p.zyx);
+}
+
+fn pbr_input_from_standard_material(in: VertexOutput, is_front: bool) -> pbr_types::PbrInput {
+    @if(STOCHASTIC_TILING && VERTEX_UVS_A) {
+        // Split each skewed rhombus along its short diagonal. Both triangles
+        // share random offsets at their common vertices, including below zero.
+        let grid = vec2(in.uv.x - in.uv.y * 0.57735027, in.uv.y * 1.15470054);
+        let f = fract(grid);
+        let upper = f.x + f.y > 1.0;
+        let q = select(f, 1.0 - f, upper);
+        let bary = vec3(max(0.0, 1.0 - q.x - q.y), q);
+        let w = bary * bary * bary;
+        let k = w / dot(w, vec3(1.0));
+        let cell = floor(grid);
+        let a = tile_hash(cell + select(vec2(0.0), vec2(1.0), upper));
+        let b = tile_hash(cell + select(vec2(1.0, 0.0), vec2(0.0, 1.0), upper));
+        let c = tile_hash(cell + select(vec2(0.0, 1.0), vec2(1.0, 0.0), upper));
+        var x = sample_standard_material(a.xy, in, is_front);
+        let y = sample_standard_material(b.xy, in, is_front);
+        let z = sample_standard_material(c.xy, in, is_front);
+        // Low-frequency value noise spans several texture repeats.
+        let coarse = grid * 0.31;
+        let v = floor(coarse);
+        let t = smoothstep(vec2(0.0), vec2(1.0), fract(coarse));
+        let tone = mix(mix(tile_hash(v).z, tile_hash(v + vec2(1.0, 0.0)).z, t.x),
+                       mix(tile_hash(v + vec2(0.0, 1.0)).z, tile_hash(v + vec2(1.0)).z, t.x), t.y);
+        let rgb = x.material.base_color.rgb * k.x + y.material.base_color.rgb * k.y + z.material.base_color.rgb * k.z;
+        x.material.base_color = vec4(rgb * (0.88 + 0.24 * tone), x.material.base_color.a);
+        x.material.perceptual_roughness = dot(k, vec3(x.material.perceptual_roughness, y.material.perceptual_roughness, z.material.perceptual_roughness));
+        x.material.metallic = dot(k, vec3(x.material.metallic, y.material.metallic, z.material.metallic));
+        x.N = normalize(x.N * k.x + y.N * k.y + z.N * k.z);
+        return x;
+    }
+    @else
+    return sample_standard_material(vec2(0.0), in, is_front);
 }

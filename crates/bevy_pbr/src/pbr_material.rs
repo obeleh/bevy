@@ -679,6 +679,11 @@ pub struct StandardMaterial {
     /// Whether to enable fog for this material.
     pub fog_enabled: bool,
 
+    /// Blend three translated samples of repeating UV0 textures on a triangular grid.
+    /// For opaque, non-directional surfaces using base color, normals, roughness
+    /// and optional depth. Other channels use the first sample.
+    pub stochastic_tiling: bool,
+
     /// How to apply the alpha channel of the `base_color_texture`.
     ///
     /// See [`AlphaMode`] for details. Defaults to [`AlphaMode::Opaque`].
@@ -933,6 +938,7 @@ impl Default for StandardMaterial {
             cull_mode: Some(Face::Back),
             unlit: false,
             fog_enabled: true,
+            stochastic_tiling: false,
             alpha_mode: AlphaMode::Opaque,
             depth_bias: 0.0,
             depth_map: None,
@@ -1275,6 +1281,7 @@ bitflags! {
         const CLEARCOAT_NORMAL_UV      = 0x100000;
         const SPECULAR_UV              = 0x200000;
         const SPECULAR_TINT_UV         = 0x400000;
+        const STOCHASTIC_TILING        = 0x800000;
         const DEPTH_BIAS               = 0xffffffff_00000000;
     }
 }
@@ -1286,6 +1293,10 @@ impl From<&StandardMaterial> for StandardMaterialKey {
         let uses_screen_space_specular_transmission =
             material.uses_screen_space_specular_transmission();
         let mut key = StandardMaterialKey::empty();
+        key.set(
+            StandardMaterialKey::STOCHASTIC_TILING,
+            material.stochastic_tiling,
+        );
         key.set(
             StandardMaterialKey::CULL_FRONT,
             material.cull_mode == Some(Face::Front),
@@ -1485,6 +1496,7 @@ impl Material for StandardMaterial {
                     StandardMaterialKey::NORMAL_MAP,
                     "STANDARD_MATERIAL_NORMAL_MAP",
                 ),
+                (StandardMaterialKey::STOCHASTIC_TILING, "STOCHASTIC_TILING"),
                 (StandardMaterialKey::RELIEF_MAPPING, "RELIEF_MAPPING"),
                 (
                     StandardMaterialKey::DIFFUSE_TRANSMISSION,
