@@ -41,7 +41,13 @@ pub fn main_transparent_pass_2d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let color_attachments = [Some(target.get_color_attachment())];
+    let mut color = target.get_color_attachment();
+    if crate::direct_output::direct_ui(world, view_entity, camera, target, extracted_view)
+        && let Some(output) = target.out_texture_color_attachment(None)
+    {
+        color.view = output.view;
+    }
+    let color_attachments = [Some(color)];
     // NOTE: For the transparent pass we load the depth buffer. There should be no
     // need to write to it, but store is set to `true` as a workaround for issue #3776,
     // https://github.com/bevyengine/bevy/issues/3776

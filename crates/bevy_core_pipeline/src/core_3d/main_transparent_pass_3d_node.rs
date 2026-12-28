@@ -42,6 +42,11 @@ pub fn main_transparent_pass_3d(
         oit_resolve_pipeline_id,
     ) = view.into_inner();
 
+    // The opaque pass already drew this phase into the resolved output.
+    if crate::direct_output::resolve_world(world, view_entity, camera, target, extracted_view) {
+        return;
+    }
+
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
     else {
         return;

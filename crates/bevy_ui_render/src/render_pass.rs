@@ -53,9 +53,22 @@ pub fn ui_pass(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
+    let mut color = target.get_unsampled_color_attachment();
+    if let Some(view) = world.get::<ExtractedView>(ui_view_target.0)
+        && bevy_core_pipeline::direct_output::direct_ui(
+            world,
+            ui_view_target.0,
+            camera,
+            target,
+            view,
+        )
+        && let Some(output) = target.out_texture_color_attachment(None)
+    {
+        color.view = output.view;
+    }
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("ui"),
-        color_attachments: &[Some(target.get_unsampled_color_attachment())],
+        color_attachments: &[Some(color)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,

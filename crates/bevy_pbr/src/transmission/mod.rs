@@ -39,7 +39,12 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
             .add_render_command::<Transmissive3d, DrawMaterial>()
             .add_systems(
                 Render,
-                sort_phase_system::<Transmissive3d>.in_set(RenderSystems::PhaseSort),
+                (
+                    sort_phase_system::<Transmissive3d>.in_set(RenderSystems::PhaseSort),
+                    record_transmissive_views
+                        .in_set(RenderSystems::PhaseSort)
+                        .after(sort_phase_system::<Transmissive3d>),
+                ),
             )
             .add_systems(ExtractSchedule, phase::extract_transmissive_camera_phases)
             .add_systems(
@@ -54,6 +59,21 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
                     .in_set(Core3dSystems::MainPass),
             );
     }
+}
+
+/// Keeps transmissive views off the direct output path, which would discard
+/// the resolved opaque color that transmission samples.
+fn record_transmissive_views(
+    phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
+    mut views: ResMut<bevy_core_pipeline::direct_output::TransmissiveViews>,
+) {
+    views.0.clear();
+    views.0.extend(
+        phases
+            .iter()
+            .filter(|(_, phase)| !phase.items.is_empty())
+            .map(|(view, _)| *view),
+    );
 }
 
 /// Configures transmission behavior, offering a trade-off between performance and visual fidelity.

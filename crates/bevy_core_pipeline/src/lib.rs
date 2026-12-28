@@ -10,6 +10,7 @@ pub mod blit;
 pub mod core_2d;
 pub mod core_3d;
 pub mod deferred;
+pub mod direct_output;
 pub mod fullscreen_material;
 pub mod mip_generation;
 pub mod oit;
@@ -49,6 +50,9 @@ impl Plugin for CorePipelinePlugin {
         load_shader_library!(app, "fullscreen_vertex_shader.wesl");
         load_shader_library!(app, "tonemapping.wesl");
 
+        app.add_plugins(bevy_render::extract_component::ExtractComponentPlugin::<
+            direct_output::DirectOutput,
+        >::default());
         app.add_plugins((Core2dPlugin, Core3dPlugin, CopyDeferredLightingIdPlugin))
             .add_plugins((
                 BlitPlugin,
@@ -61,6 +65,9 @@ impl Plugin for CorePipelinePlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
+        render_app
+            .init_resource::<direct_output::VolumetricDepthRequired>()
+            .init_resource::<direct_output::TransmissiveViews>();
         render_app.init_resource::<FullscreenShader>().add_systems(
             RenderGraph,
             (

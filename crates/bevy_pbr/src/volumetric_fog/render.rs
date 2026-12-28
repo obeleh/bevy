@@ -244,6 +244,9 @@ pub fn extract_volumetric_fog(
     fog_volumes: Extract<Query<(RenderEntity, &FogVolume, &GlobalTransform)>>,
     volumetric_lights: Extract<Query<(RenderEntity, &VolumetricLight)>>,
 ) {
+    commands.insert_resource(bevy_core_pipeline::direct_output::VolumetricDepthRequired(
+        !fog_volumes.is_empty(),
+    ));
     if volumetric_lights.is_empty() {
         // TODO: needs better way to handle clean up in render world
         for (entity, ..) in view_targets.iter() {

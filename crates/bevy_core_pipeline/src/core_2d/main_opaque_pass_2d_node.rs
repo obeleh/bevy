@@ -36,6 +36,12 @@ pub fn main_opaque_pass_2d(
         return;
     };
 
+    // An empty 2D phase on a direct output camera leaves the clear to the
+    // first HUD draw, or to the output node if nothing draws.
+    if crate::direct_output::direct_ui(world, view_entity, camera, target, extracted_view) {
+        return;
+    }
+
     #[cfg(feature = "trace")]
     let _span = info_span!("main_opaque_pass_2d").entered();
 

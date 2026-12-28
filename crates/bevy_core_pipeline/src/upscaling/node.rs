@@ -6,7 +6,7 @@ use bevy_render::{
     diagnostic::RecordDiagnostics,
     render_resource::{BindGroup, PipelineCache, RenderPassDescriptor, TextureViewId},
     renderer::{RenderContext, ViewQuery},
-    view::ViewTarget,
+    view::{ExtractedView, ViewTarget},
 };
 
 #[derive(Default)]
@@ -15,6 +15,7 @@ pub struct UpscalingBindGroupCache {
 }
 
 pub fn upscaling(
+    world: &World,
     view: ViewQuery<(
         &ViewTarget,
         &ViewUpscalingPipeline,
@@ -26,7 +27,35 @@ pub fn upscaling(
     mut cache: Local<UpscalingBindGroupCache>,
     mut ctx: RenderContext,
 ) {
+    let entity = view.entity();
     let (target, upscaling_target, camera) = view.into_inner();
+
+    if world
+        .get::<crate::direct_output::DirectOutput>(entity)
+        .is_some()
+    {
+        // The output attachment is marked only when a pass actually wrote it.
+        if target.needs_present() {
+            return;
+        }
+        // An empty 2D phase deferred its clear to the HUD, but there were no
+        // UI draws either. Never blit a stale intermediate.
+        if let (Some(camera), Some(view)) = (camera, world.get::<ExtractedView>(entity))
+            && crate::direct_output::direct_ui(world, entity, camera, target, view)
+            && let Some(mut color) = target.out_texture_color_attachment(None)
+        {
+            color.ops = target.get_unsampled_color_attachment().ops;
+            let _clear = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+                label: Some("clear_empty_direct_output"),
+                color_attachments: &[Some(color)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            return;
+        }
+    }
 
     let clear_color = if let Some(camera) = camera {
         match camera.output_mode {

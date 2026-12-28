@@ -10,7 +10,7 @@ use bevy_log::info_span;
 use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
-    render_phase::ViewBinnedRenderPhases,
+    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
     render_resource::{PipelineCache, RenderPassDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget, ViewUniformOffset},
@@ -61,8 +61,23 @@ pub fn main_opaque_pass_3d(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
-    let color_attachments = [Some(target.get_color_attachment())];
-    let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+    let mut color = target.get_color_attachment();
+    let mut store_depth = StoreOp::Store;
+    let mut transparent = None;
+    if crate::direct_output::resolve_world(world, view_entity, camera, target, extracted_view)
+        && let Some(output) = target.out_texture_color_attachment(None)
+    {
+        // Resolve once after all color draws. Neither multisample surface
+        // has a later reader on this path.
+        color.ops.store = StoreOp::Discard;
+        color.resolve_target = Some(output.view);
+        store_depth = StoreOp::Discard;
+        transparent = world
+            .resource::<ViewSortedRenderPhases<super::Transparent3d>>()
+            .get(&extracted_view.retained_view_entity);
+    }
+    let color_attachments = [Some(color)];
+    let depth_stencil_attachment = Some(depth.get_attachment(store_depth));
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some("main_opaque_pass_3d"),
@@ -107,6 +122,13 @@ pub fn main_opaque_pass_3d(
             &[view_uniform_offset.offset, skybox_bind_group.1],
         );
         render_pass.draw(0..3, 0..1);
+    }
+
+    if let Some(phase) = transparent
+        && !phase.items.is_empty()
+        && let Err(err) = phase.render(&mut render_pass, world, view_entity)
+    {
+        error!("Combined transparent draw failed {err:?}");
     }
 
     pass_span.end(&mut render_pass);
