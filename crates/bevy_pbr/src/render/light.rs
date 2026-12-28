@@ -62,7 +62,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::*,
     render_resource::*,
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{PendingCommandBuffers, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::*,
     view::ExtractedView,
     Extract,
@@ -2918,27 +2918,77 @@ impl CachedRenderPipelinePhaseItem for Shadow {
 pub const EARLY_SHADOW_PASS: bool = false;
 pub const LATE_SHADOW_PASS: bool = true;
 
+// On macOS, one command buffer per cube face can stall during bursts of
+// point lights. Record a cube's faces into one buffer there, and keep one
+// buffer per face elsewhere so that encoders still finish in parallel.
+const BATCH_CUBE_FACES: bool = cfg!(target_os = "macos");
+
 /// Renders the shadow maps that aren't associated with a specific view.
 ///
 /// At present, these consist of the point and spot light shadow maps.
 pub fn shared_shadow_pass<const IS_LATE: bool>(
     world: &World,
-    view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>)>,
+    view_light_query: ViewQuery<(
+        Entity,
+        &ShadowView,
+        &ExtractedView,
+        Has<OcclusionCulling>,
+        Option<&LightEntity>,
+    )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     mut ctx: RenderContext,
 ) {
-    let (view_light_entity, view_light, extracted_light_view, occlusion_culling) =
+    let (view_light_entity, view_light, extracted_light_view, occlusion_culling, light) =
         view_light_query.into_inner();
-    view_shadow_pass::<IS_LATE>(
-        view_light_entity,
-        view_light,
-        extracted_light_view,
+    // Occlusion culling reads each face's early depth before the next face,
+    // so only faces without it can share an encoder.
+    let cube = match light {
+        Some(LightEntity::Point { light_entity, .. })
+            if BATCH_CUBE_FACES && !IS_LATE && !occlusion_culling =>
+        {
+            Some(light_entity.to_bits())
+        }
+        _ => None,
+    };
+    let Some(group) = cube else {
+        view_shadow_pass::<IS_LATE>(
+            view_light_entity,
+            view_light,
+            extracted_light_view,
+            occlusion_culling,
+            None,
+            world,
+            &shadow_render_phases,
+            &mut ctx,
+        );
+        return;
+    };
+    let Some(shadow_phase) = shadow_phase_to_draw::<IS_LATE>(
         occlusion_culling,
-        None,
-        world,
+        extracted_light_view,
         &shadow_render_phases,
-        &mut ctx,
-    );
+    ) else {
+        return;
+    };
+    #[cfg(feature = "trace")]
+    let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
+    let descriptor = shadow_pass_descriptor(view_light);
+    // Each face runs its own schedule, and its preprocessing is queued just
+    // before its draws. Preprocessing writes only that face's own slices of
+    // the per-frame buffers, so the earlier faces' draws may follow it.
+    let mut continued = ctx.continue_group(world.resource::<PendingCommandBuffers>(), group);
+    let mut render_pass = match continued.as_deref_mut() {
+        Some(encoder) => {
+            TrackedRenderPass::new(ctx.render_device(), encoder.begin_render_pass(&descriptor))
+        }
+        None => {
+            ctx.group_encoder(group);
+            ctx.begin_tracked_render_pass(descriptor)
+        }
+    };
+    if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
+        error!("Error encountered while rendering the shadow phase {err:?}");
+    }
 }
 
 /// Renders the shadow maps that are associated with a specific view.
@@ -3047,28 +3097,18 @@ fn view_shadow_pass<const IS_LATE: bool>(
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
     ctx: &mut RenderContext,
 ) {
-    if IS_LATE && !occlusion_culling {
-        return;
-    }
-
-    let Some(shadow_phase) = shadow_render_phases.get(&extracted_light_view.retained_view_entity)
-    else {
+    let Some(shadow_phase) = shadow_phase_to_draw::<IS_LATE>(
+        occlusion_culling,
+        extracted_light_view,
+        shadow_render_phases,
+    ) else {
         return;
     };
 
     #[cfg(feature = "trace")]
     let _shadow_pass_span = info_span!("", "{}", view_light.pass_name).entered();
 
-    let depth_stencil_attachment = Some(view_light.depth_attachment.get_attachment(StoreOp::Store));
-
-    let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-        label: Some(&view_light.pass_name),
-        color_attachments: &[],
-        depth_stencil_attachment,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
+    let mut render_pass = ctx.begin_tracked_render_pass(shadow_pass_descriptor(view_light));
 
     if let Some([x, y, width, height]) = scissor {
         render_pass.set_scissor_rect(x, y, width, height);
@@ -3076,6 +3116,30 @@ fn view_shadow_pass<const IS_LATE: bool>(
 
     if let Err(err) = shadow_phase.render(&mut render_pass, world, view_light_entity) {
         error!("Error encountered while rendering the shadow phase {err:?}");
+    }
+}
+
+fn shadow_phase_to_draw<'a, const IS_LATE: bool>(
+    occlusion_culling: bool,
+    extracted_light_view: &ExtractedView,
+    shadow_render_phases: &'a ViewBinnedRenderPhases<Shadow>,
+) -> Option<&'a BinnedRenderPhase<Shadow>> {
+    // There's no need for a late shadow pass if the light isn't using
+    // occlusion culling.
+    if IS_LATE && !occlusion_culling {
+        return None;
+    }
+    shadow_render_phases.get(&extracted_light_view.retained_view_entity)
+}
+
+fn shadow_pass_descriptor(view_light: &ShadowView) -> RenderPassDescriptor<'_> {
+    RenderPassDescriptor {
+        label: Some(&view_light.pass_name),
+        color_attachments: &[],
+        depth_stencil_attachment: Some(view_light.depth_attachment.get_attachment(StoreOp::Store)),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
     }
 }
 

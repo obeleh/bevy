@@ -19,6 +19,7 @@ use bevy_log::info_span;
 #[cfg(not(target_arch = "wasm32"))]
 use bevy_tasks::ComputeTaskPool;
 use core::marker::PhantomData;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use wgpu::CommandBuffer;
 
 #[derive(Default)]
@@ -33,6 +34,32 @@ enum PendingCommandBuffer {
         #[cfg(feature = "trace")]
         name: Cow<'static, str>,
     },
+    /// An encoder that later system runs in the same group may continue
+    /// while it is the last pending entry.
+    Grouped {
+        group: u64,
+        encoder: Mutex<CommandEncoder>,
+        #[cfg(feature = "trace")]
+        name: Cow<'static, str>,
+    },
+}
+
+impl PendingCommandBuffer {
+    fn ungroup(self) -> Self {
+        match self {
+            Self::Grouped {
+                encoder,
+                #[cfg(feature = "trace")]
+                name,
+                ..
+            } => Self::Encoder {
+                encoder: encoder.into_inner().unwrap_or_else(PoisonError::into_inner),
+                #[cfg(feature = "trace")]
+                name,
+            },
+            other => other,
+        }
+    }
 }
 
 wgpu_wrapper!(struct WgpuPendingCommandBuffersInner(PendingCommandBuffersInner));
@@ -75,7 +102,7 @@ impl PendingCommandBuffers {
         #[cfg(feature = "trace")]
         let _finish_command_buffers_span = info_span!("finish_command_buffers").entered();
 
-        let commands = self.0.commands.drain(..);
+        let commands = self.0.commands.drain(..).map(PendingCommandBuffer::ungroup);
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -85,6 +112,28 @@ impl PendingCommandBuffers {
         #[cfg(not(target_arch = "wasm32"))]
         {
             finish_parallel(commands)
+        }
+    }
+
+    fn trailing_encoder(&self, group: u64) -> Option<MutexGuard<'_, CommandEncoder>> {
+        match self.0.commands.last()? {
+            PendingCommandBuffer::Grouped {
+                group: tag,
+                encoder,
+                ..
+            } if *tag == group => Some(encoder.lock().unwrap_or_else(PoisonError::into_inner)),
+            _ => None,
+        }
+    }
+
+    fn move_group_to_end(&mut self, group: u64) {
+        let commands = &mut self.0.commands;
+        let found = commands.iter().rposition(
+            |command| matches!(command, PendingCommandBuffer::Grouped { group: tag, .. } if *tag == group),
+        );
+        if let Some(index) = found {
+            let command = commands.remove(index);
+            commands.push(command);
         }
     }
 
@@ -108,6 +157,7 @@ fn finish_sequential(
     commands.into_iter().map(|command| match command {
         PendingCommandBuffer::Buffer(command_buffer) => command_buffer,
         PendingCommandBuffer::Encoder { encoder, .. } => encoder.finish(),
+        PendingCommandBuffer::Grouped { .. } => unreachable!("ungrouped before finishing"),
     })
 }
 
@@ -136,6 +186,9 @@ fn finish_parallel(
                         (index, encoder.finish())
                     });
                 }
+                PendingCommandBuffer::Grouped { .. } => {
+                    unreachable!("ungrouped before finishing")
+                }
             }
         }
     });
@@ -150,17 +203,30 @@ fn finish_parallel(
 #[derive(Default)]
 struct RenderContextStateInner {
     command_encoder: Option<CommandEncoder>,
+    group: Option<u64>,
+    continued: Option<u64>,
     commands: Vec<PendingCommandBuffer>,
     render_device: Option<RenderDevice>,
 }
 
 impl RenderContextStateInner {
     fn flush_encoder(&mut self) {
+        let group = self.group.take();
         if let Some(encoder) = self.command_encoder.take() {
-            self.commands.push(PendingCommandBuffer::Encoder {
-                encoder,
-                #[cfg(feature = "trace")]
-                name: "RenderContextState::flush_encoder".into(),
+            #[cfg(feature = "trace")]
+            let name = "RenderContextState::flush_encoder".into();
+            self.commands.push(match group {
+                Some(group) => PendingCommandBuffer::Grouped {
+                    group,
+                    encoder: Mutex::new(encoder),
+                    #[cfg(feature = "trace")]
+                    name,
+                },
+                None => PendingCommandBuffer::Encoder {
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                },
             });
         }
     }
@@ -210,16 +276,22 @@ impl SystemBuffer for RenderContextState {
         let inner = &mut *self.0;
 
         inner.flush_encoder();
+        let continued = inner.continued.take();
 
         #[cfg(feature = "trace")]
         for command in &mut inner.commands {
-            if let PendingCommandBuffer::Encoder { name, .. } = command {
+            if let PendingCommandBuffer::Encoder { name, .. }
+            | PendingCommandBuffer::Grouped { name, .. } = command
+            {
                 *name = _system_meta.name().clone().into();
             }
         }
 
-        if !inner.commands.is_empty() {
+        if !inner.commands.is_empty() || continued.is_some() {
             let mut pending = world.resource_mut::<PendingCommandBuffers>();
+            if let Some(group) = continued {
+                pending.move_group_to_end(group);
+            }
             pending.append(&mut inner.commands);
         }
 
@@ -277,6 +349,30 @@ impl<'w, 's> RenderContext<'w, 's> {
 
         let render_pass = command_encoder.begin_render_pass(&descriptor);
         TrackedRenderPass::new(&self.render_device, render_pass)
+    }
+
+    /// Tags the encoder this system records into with `group`, so later
+    /// runs can continue it with [`Self::continue_group`].
+    pub fn group_encoder(&mut self, group: u64) {
+        self.state.0.group = Some(group);
+    }
+
+    /// Continues the `group` encoder if it is still the last pending entry,
+    /// which saves a command buffer per run. When this system's commands are
+    /// applied, the encoder moves to the end of the queue, so everything it
+    /// records still follows the commands queued before this system.
+    ///
+    /// Commands that other systems apply between this run and its own apply
+    /// then precede the commands of the group's earlier runs. Use this only
+    /// when those commands can't touch what the earlier runs read or write.
+    pub fn continue_group<'a>(
+        &mut self,
+        pending: &'a PendingCommandBuffers,
+        group: u64,
+    ) -> Option<MutexGuard<'a, CommandEncoder>> {
+        let encoder = pending.trailing_encoder(group)?;
+        self.state.0.continued = Some(group);
+        Some(encoder)
     }
 
     /// Adds a finished command buffer to be submitted later.
