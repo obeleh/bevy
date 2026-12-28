@@ -8,7 +8,7 @@ import package::render::{
 @if(BINDLESS)
 import package::render::pbr_bindings::material_indices;
 
-fn sample_depth_map(uv: vec2<f32>, material_bind_group_slot: u32) -> f32 {
+fn sample_depth_map(uv: vec2<f32>, lod: f32, material_bind_group_slot: u32) -> f32 {
     // We use `textureSampleLevel` over `textureSample` because the wgpu DX12
     // backend (Fxc) panics when using "gradient instructions" inside a loop.
     // It results in the whole loop being unrolled by the shader compiler,
@@ -24,15 +24,24 @@ fn sample_depth_map(uv: vec2<f32>, material_bind_group_slot: u32) -> f32 {
         bindless_textures_2d[material_indices[material_bind_group_slot].depth_map_texture],
         bindless_samplers_filtering[material_indices[material_bind_group_slot].depth_map_sampler],
         uv,
-        0.0
+        lod
     ).r;
     @else
     return textureSampleLevel(
         depth_map_texture,
         depth_map_sampler,
         uv,
-        0.0
+        lod
     ).r;
+}
+
+fn depth_map_size(material_bind_group_slot: u32) -> vec2<f32> {
+    @if(BINDLESS)
+    return vec2<f32>(textureDimensions(
+        bindless_textures_2d[material_indices[material_bind_group_slot].depth_map_texture]
+    ));
+    @else
+    return vec2<f32>(textureDimensions(depth_map_texture));
 }
 
 /// An implementation of parallax mapping, see https://en.wikipedia.org/wiki/Parallax_mapping
@@ -45,9 +54,25 @@ fn parallaxed_uv(
     original_uv: vec2<f32>,
     /// The vector from the camera to the fragment at the surface in tangent space
     Vt: vec3<f32>,
+    /// Screen-space derivatives of `original_uv`
+    uv_ddx: vec2<f32>,
+    uv_ddy: vec2<f32>,
     material_bind_group_slot: u32,
 ) -> vec2<f32> {
     if max_layer_count < 1.0 {
+        return original_uv;
+    }
+
+    // Pick the mip level once, outside the loop, from the minor axis of the
+    // pixel footprint, as anisotropic filtering does. Always sampling mip 0
+    // aliases on distant surfaces.
+    let size = depth_map_size(material_bind_group_slot);
+    let footprint = min(length(uv_ddx * size), length(uv_ddy * size));
+    let lod = max(log2(max(footprint, 1e-6)), 0.0);
+    // Where one pixel covers 4 or more texels the shift shrinks below a
+    // pixel or two. Fade it out there and skip the march entirely.
+    let fade = 1.0 - smoothstep(1.5, 3.0, lod);
+    if fade <= 0.0 {
         return original_uv;
     }
     var uv = original_uv;
@@ -68,12 +93,12 @@ fn parallaxed_uv(
     // We mix with minimum value 1.0 because otherwise,
     // with 0.0, we get a division by zero in surfaces parallel to viewport,
     // resulting in a singularity.
-    let layer_count = mix(max_layer_count, 1.0, view_steepness);
+    let layer_count = max(mix(max_layer_count, 1.0, view_steepness) * fade, 1.0);
     let layer_depth = 1.0 / layer_count;
-    var delta_uv = depth_scale * layer_depth * Vt.xy * vec2(1.0, -1.0) / view_steepness;
+    var delta_uv = depth_scale * fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / view_steepness;
 
     var current_layer_depth = 0.0;
-    var texture_depth = sample_depth_map(uv, material_bind_group_slot);
+    var texture_depth = sample_depth_map(uv, lod, material_bind_group_slot);
 
     // texture_depth > current_layer_depth means the depth map depth is deeper
     // than the depth the ray would be at this UV offset so the ray has not
@@ -81,7 +106,7 @@ fn parallaxed_uv(
     for (var i: i32 = 0; texture_depth > current_layer_depth && i <= i32(layer_count); i++) {
         current_layer_depth += layer_depth;
         uv += delta_uv;
-        texture_depth = sample_depth_map(uv, material_bind_group_slot);
+        texture_depth = sample_depth_map(uv, lod, material_bind_group_slot);
     }
 
     @if(RELIEF_MAPPING) {
@@ -99,7 +124,7 @@ fn parallaxed_uv(
     current_layer_depth -= delta_depth;
 
     for (var i: u32 = 0u; i < max_steps; i++) {
-        texture_depth = sample_depth_map(uv, material_bind_group_slot);
+        texture_depth = sample_depth_map(uv, lod, material_bind_group_slot);
 
         // Halve the deltas for the next step
         delta_uv *= 0.5;
@@ -123,7 +148,7 @@ fn parallaxed_uv(
     // may skip small details and result in writhing material artifacts.
     let previous_uv = uv - delta_uv;
     let next_depth = texture_depth - current_layer_depth;
-    let previous_depth = sample_depth_map(previous_uv, material_bind_group_slot) -
+    let previous_depth = sample_depth_map(previous_uv, lod, material_bind_group_slot) -
         current_layer_depth + layer_depth;
 
     let weight = next_depth / (next_depth - previous_depth);

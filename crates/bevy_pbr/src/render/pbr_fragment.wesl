@@ -136,6 +136,25 @@ pbr_input.material.uv_transform = uv_transform;
 @elif(VERTEX_UVS)
     var uv_b = uv;
 
+// Parallax mapping picks its own mip level. Take the derivatives here, in
+// uniform control flow, before the per-material branch.
+@if(VERTEX_UVS && VERTEX_TANGENTS && MESHLET_MESH_MATERIAL_PASS)
+    let parallax_uv_ddx = bias.ddx_uv;
+@elif(VERTEX_UVS && VERTEX_TANGENTS)
+    let parallax_uv_ddx = dpdx(uv);
+@if(VERTEX_UVS && VERTEX_TANGENTS && MESHLET_MESH_MATERIAL_PASS)
+    let parallax_uv_ddy = bias.ddy_uv;
+@elif(VERTEX_UVS && VERTEX_TANGENTS)
+    let parallax_uv_ddy = dpdy(uv);
+@if(VERTEX_UVS_B && VERTEX_TANGENTS && MESHLET_MESH_MATERIAL_PASS)
+    let parallax_uv_b_ddx = bias.ddx_uv;
+@elif(VERTEX_UVS_B && VERTEX_TANGENTS)
+    let parallax_uv_b_ddx = dpdx(uv_b);
+@if(VERTEX_UVS_B && VERTEX_TANGENTS && MESHLET_MESH_MATERIAL_PASS)
+    let parallax_uv_b_ddy = bias.ddy_uv;
+@elif(VERTEX_UVS_B && VERTEX_TANGENTS)
+    let parallax_uv_b_ddy = dpdy(uv_b);
+
 @if(VERTEX_UVS && VERTEX_TANGENTS)
     if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_DEPTH_MAP_BIT) != 0u) {
         let V = pbr_input.V;
@@ -168,6 +187,8 @@ pbr_input.material.uv_transform = uv_transform;
             // parallax mapping algorithm easier to understand and reason
             // about.
             -Vt,
+            parallax_uv_ddx,
+            parallax_uv_ddy,
             slot,
         );
 }
@@ -183,6 +204,8 @@ pbr_input.material.uv_transform = uv_transform;
             // parallax mapping algorithm easier to understand and reason
             // about.
             -Vt,
+            parallax_uv_b_ddx,
+            parallax_uv_b_ddy,
             slot,
         );
 }
