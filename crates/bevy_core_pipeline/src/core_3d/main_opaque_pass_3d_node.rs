@@ -67,11 +67,16 @@ pub fn main_opaque_pass_3d(
     if crate::direct_output::resolve_world(world, view_entity, camera, target, extracted_view)
         && let Some(output) = target.out_texture_color_attachment(None)
     {
-        // Resolve once after all color draws. Neither multisample surface
-        // has a later reader on this path.
+        // Resolve once after all color draws. The multisample color has no
+        // later reader on this path; the depth does only for volumetric fog.
         color.ops.store = StoreOp::Discard;
         color.resolve_target = Some(output.view);
-        store_depth = StoreOp::Discard;
+        if !world
+            .get_resource::<crate::direct_output::VolumetricDepthRequired>()
+            .is_some_and(|fog| fog.0)
+        {
+            store_depth = StoreOp::Discard;
+        }
         transparent = world
             .resource::<ViewSortedRenderPhases<super::Transparent3d>>()
             .get(&extracted_view.retained_view_entity);

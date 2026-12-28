@@ -27,7 +27,8 @@ use bevy_render::{
 #[extract_app(RenderApp)]
 pub struct DirectOutput;
 
-/// Volumetric lighting needs the resolved color and depth after the main pass.
+/// Volumetric lighting reads the depth after the main pass, so a direct
+/// resolve must store it, and blends onto the resolved color.
 #[derive(Resource, Default)]
 pub struct VolumetricDepthRequired(pub bool);
 
@@ -62,8 +63,10 @@ fn compatible(
 }
 
 /// Whether a 3D MSAA view can resolve its main pass straight into the
-/// output image and draw its transparent phase in the same pass.
-pub(crate) fn resolve_world(
+/// output image and draw its transparent phase in the same pass. Later
+/// passes that draw onto the world, such as volumetric fog, must then draw
+/// onto the output image.
+pub fn resolve_world(
     world: &World,
     entity: Entity,
     camera: &ExtractedCamera,
@@ -77,9 +80,6 @@ pub(crate) fn resolve_world(
         && world
             .get::<OrderIndependentTransparencySettings>(entity)
             .is_none()
-        && !world
-            .get_resource::<VolumetricDepthRequired>()
-            .is_some_and(|fog| fog.0)
         && !world
             .get_resource::<TransmissiveViews>()
             .is_some_and(|views| views.0.contains(&view.retained_view_entity))

@@ -10,6 +10,7 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::{Has, With},
+    world::World,
     resource::Resource,
     system::{Commands, Local, Query, Res, ResMut},
 };
@@ -20,6 +21,7 @@ use bevy_mesh::{Mesh, MeshVertexBufferLayoutRef};
 use bevy_render::{
     diagnostic::RecordDiagnostics,
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
+    camera::ExtractedCamera,
     render_asset::RenderAssets,
     render_resource::{
         binding_types::{
@@ -301,7 +303,10 @@ pub fn extract_volumetric_fog(
 }
 
 pub fn volumetric_fog(
+    world: &World,
     view: ViewQuery<(
+        &ExtractedCamera,
+        &ExtractedView,
         &ViewTarget,
         &ViewDepthStencilTexture,
         &ViewVolumetricFogPipelines,
@@ -318,7 +323,10 @@ pub fn volumetric_fog(
     render_meshes: Res<RenderAssets<RenderMesh>>,
     mut ctx: RenderContext,
 ) {
+    let view_entity = view.entity();
     let (
+        camera,
+        extracted_view,
         view_target,
         view_depth_texture,
         view_volumetric_lighting_pipelines,
@@ -326,6 +334,21 @@ pub fn volumetric_fog(
         view_bind_group,
         msaa,
     ) = view.into_inner();
+
+    // A view whose main pass resolved straight into its output image has
+    // nothing in the main texture; blend onto the output instead.
+    let color_view = if bevy_core_pipeline::direct_output::resolve_world(
+        world,
+        view_entity,
+        camera,
+        view_target,
+        extracted_view,
+    ) {
+        view_target.out_texture()
+    } else {
+        None
+    }
+    .unwrap_or_else(|| view_target.main_texture_view());
 
     // Fetch the uniform buffer and binding.
     let (
@@ -426,7 +449,7 @@ pub fn volumetric_fog(
         let render_pass_descriptor = RenderPassDescriptor {
             label: Some("volumetric lighting pass"),
             color_attachments: &[Some(RenderPassColorAttachment {
-                view: view_target.main_texture_view(),
+                view: color_view,
                 depth_slice: None,
                 resolve_target: None,
                 ops: Operations {
