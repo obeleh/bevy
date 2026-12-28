@@ -358,6 +358,47 @@ impl Frustum {
         true
     }
 
+    /// Camera culling uses the side and near planes for both the bounding
+    /// sphere and the box. Share the center distance between the two tests.
+    #[inline]
+    pub(crate) fn intersects_camera_bounds(
+        &self,
+        aabb: &Aabb,
+        world_from_local: &Affine3A,
+    ) -> bool {
+        let center = world_from_local.transform_point3a(aabb.center).extend(1.0);
+        let axes = &world_from_local.matrix3;
+        let planes = &self.half_spaces;
+        let sides = Vec4::new(
+            planes[0].normal_d().dot(center),
+            planes[1].normal_d().dot(center),
+            planes[2].normal_d().dot(center),
+            planes[3].normal_d().dot(center),
+        );
+        let near = planes[Self::NEAR_PLANE_IDX].normal_d().dot(center);
+        let closest = sides.min_element().min(near);
+        if closest > 0.0 {
+            return true;
+        }
+        // Match GlobalTransform::radius_vec3a, but only for centers outside or on a plane.
+        let radius = (*axes * aabb.half_extents).length();
+        if closest + radius <= 0.0 {
+            return false;
+        }
+        // Only planes touching or excluding the center need an exact box projection.
+        let mut mask =
+            sides.cmple(Vec4::ZERO).bitmask() | (u32::from(near <= 0.0) << Self::NEAR_PLANE_IDX);
+        let distances = [sides.x, sides.y, sides.z, sides.w, near];
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            if distances[i] + aabb.relative_radius(&planes[i].normal(), axes) <= 0.0 {
+                return false;
+            }
+            mask &= mask - 1;
+        }
+        true
+    }
+
     /// Checks if an Oriented Bounding Box (obb) intersects the frustum.
     #[inline]
     pub fn intersects_obb(
@@ -852,6 +893,34 @@ mod tests {
             let general = aabb.is_in_half_space(&half_space, &Affine3A::IDENTITY);
             let identity = aabb.is_in_half_space_identity(&half_space);
             assert_eq!(general, identity,);
+        }
+    }
+
+    #[test]
+    fn camera_bounds_match_sphere_then_box() {
+        for fr in [frustum(), big_frustum(), long_frustum()] {
+            for x in -16..=16 {
+                for z in -16..=16 {
+                    let transform = Affine3A::from_scale_rotation_translation(
+                        Vec3::new(-1.0, 0.5, 2.0),
+                        Quat::from_rotation_y(x as f32 * 0.1),
+                        Vec3::new(x as f32, 0.0, z as f32),
+                    );
+                    let aabb = Aabb {
+                        center: Vec3A::new(0.0, 0.25, 0.5),
+                        half_extents: Vec3A::new(0.5, 2.0, 0.25),
+                    };
+                    let sphere = Sphere {
+                        center: transform.transform_point3a(aabb.center),
+                        radius: GlobalTransform::from(transform).radius_vec3a(aabb.half_extents),
+                    };
+                    assert_eq!(
+                        fr.intersects_camera_bounds(&aabb, &transform),
+                        fr.intersects_sphere(&sphere, false)
+                            && fr.intersects_obb(&aabb, &transform, true, false)
+                    );
+                }
+            }
         }
     }
 
