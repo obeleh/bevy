@@ -14,10 +14,13 @@ import package::render::clustered_forward::ClusterableObjectIndexRanges;
 /// See:
 /// https://advances.realtimerendering.com/s2006/Mitchell-ShadingInValvesSourceEngine.pdf
 /// Slide 28, "Ambient Cube Basis"
+///
+/// Sets `found` if an irradiance volume supplies the diffuse light.
 fn irradiance_volume_light(
     world_position: vec3<f32>,
     N: vec3<f32>,
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
+    found: ptr<function, bool>,
 ) -> vec3<f32> {
     // Find all irradiance volumes that contain the fragment. We're going to
     // accumulate all the irradiance from them in a weighted sum.
@@ -80,6 +83,9 @@ fn irradiance_volume_light(
 
     if (total_weight != 0.0) {
         total_irradiance /= total_weight;
+        // Only claim the diffuse light when a volume covers the fragment, so
+        // the caller can fall back to the environment map elsewhere.
+        *found = true;
     }
 
     return total_irradiance;

@@ -706,9 +706,9 @@ fn apply_pbr_lighting(
             in.world_position.xyz,
             in.N,
             &clusterable_object_index_ranges,
+            &found_diffuse_indirect,
         );
         indirect_light += irradiance_volume_light * diffuse_color * diffuse_occlusion;
-        found_diffuse_indirect = true;
     }
 
     // Environment map light (indirect)
