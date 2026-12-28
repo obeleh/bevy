@@ -210,6 +210,8 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // going to recompute this over and over again for each directional light,
     // coming up with the same values each time.
     var background_alpha = 1.0;
+    // Whether a directional light's march has found `background_alpha`.
+    var marched = false;
 
     // If we have a density texture, transform to its local space.
     @if(DENSITY_TEXTURE)
@@ -238,6 +240,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
         // Reset `background_alpha` for a new raymarch.
         background_alpha = 1.0;
+        marched = true;
 
         // Start raymarching.
         for (var step = 0u; step < step_count; step += 1u) {
@@ -327,7 +330,9 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
 
-    // Point lights and Spot lights
+    // Point lights and Spot lights. Without a volumetric one, the march
+    // above already found the transmittance, so skip the clustered walk.
+@if(VOLUMETRIC_POINT_LIGHTS) {
     let is_orthographic = view.clip_from_view[3].w == 1.0;
 
     // Reset `background_alpha` for a new raymarch.
@@ -428,6 +433,27 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         background_alpha *= sample_attenuation;
         accumulated_color += sample_color * background_alpha;
     }
+}
+@if(!VOLUMETRIC_POINT_LIGHTS) {
+    if (!marched) {
+        background_alpha = 1.0;
+        for (var step = 0u; step < step_count; step += 1u) {
+            if (background_alpha < 0.001) {
+                break;
+            }
+            var density = density_factor;
+            @if(DENSITY_TEXTURE)
+            let P_uvw = Ro_uvw + Rd_step_uvw * f32(step);
+            @if(DENSITY_TEXTURE)
+            if (all(P_uvw >= vec3(0.0)) && all(P_uvw <= vec3(1.0))) {
+                density *= textureSampleLevel(density_texture, density_sampler, P_uvw + density_texture_offset, 0.0).r;
+            } else {
+                density = 0.0;
+            }
+            background_alpha *= exp(-step_size_world * density * (absorption + scattering));
+        }
+    }
+}
 
     // We're done! Return the color with alpha so it can be blended onto the
     // render target.

@@ -9,12 +9,12 @@ use bevy_derive::{Deref, DerefMut};
 use bevy_ecs::{
     component::Component,
     entity::Entity,
-    query::With,
+    query::{Has, With},
     resource::Resource,
     system::{Commands, Local, Query, Res, ResMut},
 };
 use bevy_image::Image;
-use bevy_light::{FogVolume, VolumetricFog, VolumetricLight};
+use bevy_light::{DirectionalLight, FogVolume, VolumetricFog, VolumetricLight};
 use bevy_math::{vec4, Affine3A, Mat4, Vec3, Vec3A, Vec4};
 use bevy_mesh::{Mesh, MeshVertexBufferLayoutRef};
 use bevy_render::{
@@ -120,7 +120,19 @@ pub struct VolumetricFogPipelineKey {
 
     /// The volumetric fog has a 3D voxel density texture.
     has_density_texture: bool,
+
+    /// A point or spot light has [`VolumetricLight`], so the raymarch must
+    /// walk the clustered lights at every step.
+    has_volumetric_point_lights: bool,
 }
+
+/// Whether any point or spot light has [`VolumetricLight`] this frame.
+///
+/// Without one, the fog shader skips its clustered-light raymarch, which
+/// otherwise costs as much as the directional one even when every light it
+/// visits is skipped.
+#[derive(Resource, Clone, Copy, Default)]
+pub struct VolumetricPointLights(pub bool);
 
 /// The same as [`VolumetricFog`] and [`FogVolume`], but formatted for
 /// the GPU.
@@ -242,8 +254,13 @@ pub fn extract_volumetric_fog(
     mut commands: Commands,
     view_targets: Extract<Query<(RenderEntity, &VolumetricFog)>>,
     fog_volumes: Extract<Query<(RenderEntity, &FogVolume, &GlobalTransform)>>,
-    volumetric_lights: Extract<Query<(RenderEntity, &VolumetricLight)>>,
+    volumetric_lights: Extract<Query<(RenderEntity, &VolumetricLight, Has<DirectionalLight>)>>,
 ) {
+    commands.insert_resource(VolumetricPointLights(
+        volumetric_lights
+            .iter()
+            .any(|(_, _, directional)| !directional),
+    ));
     commands.insert_resource(bevy_core_pipeline::direct_output::VolumetricDepthRequired(
         !fog_volumes.is_empty(),
     ));
@@ -275,7 +292,7 @@ pub fn extract_volumetric_fog(
             .insert(*fog_transform);
     }
 
-    for (entity, volumetric_light) in volumetric_lights.iter() {
+    for (entity, volumetric_light, _) in volumetric_lights.iter() {
         commands
             .get_entity(entity)
             .expect("Volumetric light entity wasn't synced.")
@@ -515,6 +532,10 @@ impl SpecializedRenderPipeline for VolumetricFogPipeline {
             shader_defs.push("DENSITY_TEXTURE".into());
         }
 
+        if key.has_volumetric_point_lights {
+            shader_defs.push("VOLUMETRIC_POINT_LIGHTS".into());
+        }
+
         let layout = self
             .mesh_view_layouts
             .get_view_layout(key.mesh_pipeline_view_key);
@@ -575,7 +596,9 @@ pub fn prepare_volumetric_fog_pipelines(
     view_targets: Query<(Entity, &ExtractedView), With<VolumetricFog>>,
     meshes: Res<RenderAssets<RenderMesh>>,
     view_key_cache: Res<ViewKeyCache>,
+    point_lights: Option<Res<VolumetricPointLights>>,
 ) {
+    let has_volumetric_point_lights = point_lights.is_some_and(|lights| lights.0);
     let Some(plane_mesh) = meshes.get(&fog_assets.plane_mesh) else {
         // There's an off chance that the mesh won't be prepared yet if `RenderAssetBytesPerFrame` limiting is in use.
         return;
@@ -592,6 +615,7 @@ pub fn prepare_volumetric_fog_pipelines(
             vertex_buffer_layout: plane_mesh.layout.clone(),
             target_format: view.target_format,
             has_density_texture: false,
+            has_volumetric_point_lights,
         };
         let textureless_pipeline_id = pipelines.specialize(
             &pipeline_cache,
