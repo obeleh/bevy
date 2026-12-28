@@ -743,7 +743,17 @@ fn pbr_input_from_standard_material(in: VertexOutput, is_front: bool) -> pbr_typ
     @if(STOCHASTIC_TILING && VERTEX_UVS_A) {
         // Split each skewed rhombus along its short diagonal. Both triangles
         // share random offsets at their common vertices, including below zero.
-        let grid = vec2(in.uv.x - in.uv.y * 0.57735027, in.uv.y * 1.15470054);
+        @if(BINDLESS) {
+            @if(MESHLET_MESH_MATERIAL_PASS)
+            let slot = in.material_bind_group_slot;
+            @else
+            let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
+            let transform = pbr_bindings::material_array[material_indices[slot].material].uv_transform;
+        }
+        @else
+        let transform = pbr_bindings::material.uv_transform;
+        let uv = (transform * vec3(in.uv, 1.0)).xy;
+        let grid = vec2(uv.x - uv.y * 0.57735027, uv.y * 1.15470054);
         let f = fract(grid);
         let upper = f.x + f.y > 1.0;
         let q = select(f, 1.0 - f, upper);
