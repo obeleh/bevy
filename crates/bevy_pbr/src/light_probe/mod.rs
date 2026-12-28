@@ -142,6 +142,9 @@ struct LightProbeInfo<C>
 where
     C: LightProbeComponent,
 {
+    // The light probe's entity in the main world.
+    entity: Entity,
+
     // The transform from world space to light probe space.
     // Stored as the transpose of the inverse transform to compress the structure
     // on the GPU (from 4 `Vec4`s to 3 `Vec4`s). The shader will transpose it
@@ -201,6 +204,9 @@ where
     /// search for the light probe with the appropriate binding index in this
     /// array.
     render_light_probes: Vec<RenderLightProbe>,
+
+    /// The main-world entity of each element of `render_light_probes`.
+    entities: Vec<Entity>,
 
     /// Information needed to render the light probe attached directly to the
     /// view, if applicable.
@@ -346,7 +352,7 @@ fn gather_environment_map_uniform(
 /// to views, performing frustum culling and distance sorting in the process.
 fn gather_light_probes<C>(
     image_assets: Res<RenderAssets<GpuImage>>,
-    light_probe_query: Extract<Query<(&GlobalTransform, &C), With<LightProbe>>>,
+    light_probe_query: Extract<Query<(Entity, &GlobalTransform, &C), With<LightProbe>>>,
     view_query: Extract<
         Query<(RenderEntity, &GlobalTransform, &Frustum, Option<&C>), With<Camera3d>>,
     >,
@@ -540,12 +546,13 @@ where
     /// [`LightProbeInfo`]. This is done for every light probe in the scene
     /// every frame.
     fn new(
-        (light_probe_transform, environment_map): (&GlobalTransform, &C),
+        (entity, light_probe_transform, environment_map): (Entity, &GlobalTransform, &C),
         image_assets: &RenderAssets<GpuImage>,
     ) -> Option<LightProbeInfo<C>> {
         let light_from_world_transposed =
             Mat4::from(light_probe_transform.affine().inverse()).transpose();
         environment_map.id(image_assets).map(|id| LightProbeInfo {
+            entity,
             world_from_light: light_probe_transform.affine(),
             light_from_world: [
                 light_from_world_transposed.x_axis,
@@ -592,6 +599,7 @@ where
             binding_index_to_textures: vec![],
             cubemap_to_binding_index: HashMap::default(),
             render_light_probes: vec![],
+            entities: vec![],
             view_light_probe_info: C::ViewLightProbeInfo::default(),
         }
     }
@@ -604,6 +612,12 @@ where
     /// Returns the number of light probes in the list.
     pub(crate) fn len(&self) -> usize {
         self.binding_index_to_textures.len()
+    }
+
+    /// Returns the index of a light probe in the array on the GPU, given its
+    /// entity in the main world.
+    pub(crate) fn index_of(&self, entity: Entity) -> Option<usize> {
+        self.entities.iter().position(|probe| *probe == entity)
     }
 
     /// Adds a cubemap to the list of bindings, if it wasn't there already, and
@@ -639,6 +653,7 @@ where
             let cubemap_index = self.get_or_insert_cubemap(&light_probe.asset_id);
 
             // Write in the light probe data.
+            self.entities.push(light_probe.entity);
             self.render_light_probes.push(RenderLightProbe {
                 light_from_world_transposed: light_probe.light_from_world,
                 texture_index: cubemap_index as i32,
@@ -656,6 +671,7 @@ where
 {
     fn clone(&self) -> Self {
         Self {
+            entity: self.entity,
             light_from_world: self.light_from_world,
             world_from_light: self.world_from_light,
             intensity: self.intensity,

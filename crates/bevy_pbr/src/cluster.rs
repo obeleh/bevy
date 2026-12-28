@@ -2,7 +2,10 @@ use core::num::NonZero;
 
 use bevy_camera::Camera;
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_light::cluster::{ClusterableObjectCounts, Clusters, GlobalClusterSettings};
+use bevy_light::{
+    cluster::{ClusterableObjectCounts, Clusters, GlobalClusterSettings},
+    EnvironmentMapLight, IrradianceVolume,
+};
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
 use bevy_render::{
     render_resource::{
@@ -14,7 +17,7 @@ use bevy_render::{
 };
 use tracing::warn;
 
-use crate::MeshPipeline;
+use crate::{MeshPipeline, RenderViewLightProbes};
 
 // NOTE: this must be kept in sync with the same constants in
 // `mesh_view_types.wgsl`.
@@ -100,14 +103,18 @@ pub struct ExtractedClusterConfig {
     pub(crate) dimensions: UVec3,
 }
 
-enum ExtractedClusterableObjectElement {
-    ClusterHeader(ClusterableObjectCounts),
-    ClusterableObjectEntity(Entity),
+/// The objects in one cluster, in the order that the shader expects them.
+struct ExtractedCluster {
+    /// The number of entries in `entities` of each type.
+    counts: ClusterableObjectCounts,
+    /// Render-world entities for lights and decals. Main-world entities for
+    /// light probes, which have no counterpart in the render world.
+    entities: Vec<Entity>,
 }
 
 #[derive(Component)]
 pub struct ExtractedClusterableObjects {
-    data: Vec<ExtractedClusterableObjectElement>,
+    data: Vec<ExtractedCluster>,
 }
 
 #[derive(ShaderType)]
@@ -256,24 +263,29 @@ pub fn extract_clusters(
             continue;
         }
 
-        let entity_count: usize = clusters
+        let data = clusters
             .clusterable_objects
             .iter()
-            .map(|l| l.entities.len())
-            .sum();
-        let mut data = Vec::with_capacity(clusters.clusterable_objects.len() + entity_count);
-        for cluster_objects in &clusters.clusterable_objects {
-            data.push(ExtractedClusterableObjectElement::ClusterHeader(
-                cluster_objects.counts,
-            ));
-            for clusterable_entity in &cluster_objects.entities {
-                if let Ok(entity) = mapper.get(*clusterable_entity) {
-                    data.push(ExtractedClusterableObjectElement::ClusterableObjectEntity(
-                        entity,
-                    ));
+            .map(|cluster_objects| {
+                let counts = cluster_objects.counts;
+                let probes = light_probe_range(&counts);
+                ExtractedCluster {
+                    counts,
+                    entities: cluster_objects
+                        .entities
+                        .iter()
+                        .enumerate()
+                        .map(|(position, entity)| {
+                            if probes.contains(&position) {
+                                *entity
+                            } else {
+                                mapper.get(*entity).unwrap_or(Entity::PLACEHOLDER)
+                            }
+                        })
+                        .collect(),
                 }
-            }
-        }
+            })
+            .collect();
 
         entity_commands.insert((
             ExtractedClusterableObjects { data },
@@ -286,46 +298,93 @@ pub fn extract_clusters(
     }
 }
 
+/// The positions of the light probes in a cluster's list of objects.
+fn light_probe_range(counts: &ClusterableObjectCounts) -> core::ops::Range<usize> {
+    let start = (counts.point_lights + counts.spot_lights) as usize;
+    start..start + (counts.reflection_probes + counts.irradiance_volumes) as usize
+}
+
+/// Looks up the GPU index of each object in a cluster and appends it to
+/// `indices`.
+///
+/// The shader finds each type of object by adding up the counts of the types
+/// before it. Therefore the returned counts leave out objects without an index.
+fn resolve_cluster_indices(
+    counts: &ClusterableObjectCounts,
+    entities: &[Entity],
+    indices: &mut Vec<usize>,
+    light_or_decal: impl Fn(Entity) -> Option<usize>,
+    reflection_probe: impl Fn(Entity) -> Option<usize>,
+    irradiance_volume: impl Fn(Entity) -> Option<usize>,
+) -> ClusterableObjectCounts {
+    let mut entities = entities.iter().copied();
+    let mut resolve = |count: u32, index_of: &dyn Fn(Entity) -> Option<usize>| {
+        let before = indices.len();
+        indices.extend(entities.by_ref().take(count as usize).filter_map(index_of));
+        (indices.len() - before) as u32
+    };
+    // Struct fields are evaluated in the order in which they're written.
+    ClusterableObjectCounts {
+        point_lights: resolve(counts.point_lights, &light_or_decal),
+        spot_lights: resolve(counts.spot_lights, &light_or_decal),
+        reflection_probes: resolve(counts.reflection_probes, &reflection_probe),
+        irradiance_volumes: resolve(counts.irradiance_volumes, &irradiance_volume),
+        decals: resolve(counts.decals, &light_or_decal),
+    }
+}
+
 pub fn prepare_clusters(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
     global_clusterable_object_meta: Res<GlobalClusterableObjectMeta>,
-    views: Query<(Entity, &ExtractedClusterableObjects)>,
+    views: Query<(
+        Entity,
+        &ExtractedClusterableObjects,
+        Option<&RenderViewLightProbes<EnvironmentMapLight>>,
+        Option<&RenderViewLightProbes<IrradianceVolume>>,
+    )>,
 ) {
     let render_device = render_device.into_inner();
     let supports_storage_buffers = matches!(
         mesh_pipeline.clustered_forward_buffer_binding_type,
         BufferBindingType::Storage { .. }
     );
-    for (entity, extracted_clusters) in &views {
+    let mut indices = Vec::new();
+    for (entity, extracted_clusters, reflection_probes, irradiance_volumes) in &views {
         let mut view_clusters_bindings =
             ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
         view_clusters_bindings.clear();
 
-        for record in &extracted_clusters.data {
-            match record {
-                ExtractedClusterableObjectElement::ClusterHeader(counts) => {
-                    let offset = view_clusters_bindings.n_indices();
-                    view_clusters_bindings.push_offset_and_counts(offset, counts);
+        'clusters: for cluster in &extracted_clusters.data {
+            indices.clear();
+            let counts = resolve_cluster_indices(
+                &cluster.counts,
+                &cluster.entities,
+                &mut indices,
+                |entity| {
+                    global_clusterable_object_meta
+                        .entity_to_index
+                        .get(&entity)
+                        .copied()
+                },
+                |entity| reflection_probes.and_then(|probes| probes.index_of(entity)),
+                |entity| irradiance_volumes.and_then(|probes| probes.index_of(entity)),
+            );
+            let offset = view_clusters_bindings.n_indices();
+            view_clusters_bindings.push_offset_and_counts(offset, &counts);
+            for &index in &indices {
+                if view_clusters_bindings.n_indices() >= ViewClusterBindings::MAX_INDICES
+                    && !supports_storage_buffers
+                {
+                    warn!(
+                        "Clusterable object index lists are full! The clusterable \
+                         objects in the view are present in too many clusters."
+                    );
+                    break 'clusters;
                 }
-                ExtractedClusterableObjectElement::ClusterableObjectEntity(entity) => {
-                    if let Some(clusterable_object_index) =
-                        global_clusterable_object_meta.entity_to_index.get(entity)
-                    {
-                        if view_clusters_bindings.n_indices() >= ViewClusterBindings::MAX_INDICES
-                            && !supports_storage_buffers
-                        {
-                            warn!(
-                                "Clusterable object index lists are full! The clusterable \
-                                 objects in the view are present in too many clusters."
-                            );
-                            break;
-                        }
-                        view_clusters_bindings.push_index(*clusterable_object_index);
-                    }
-                }
+                view_clusters_bindings.push_index(index);
             }
         }
 
@@ -576,5 +635,44 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
         Self {
             data: Box::new([UVec4::ZERO; ViewClusterBindings::MAX_UNIFORM_ITEMS]),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cluster_indices_stay_aligned_when_an_object_has_no_index() {
+        let entities: Vec<_> = (0..6)
+            .map(|row| Entity::from_raw_u32(row).unwrap())
+            .collect();
+        let counts = ClusterableObjectCounts {
+            point_lights: 2,
+            spot_lights: 1,
+            reflection_probes: 1,
+            irradiance_volumes: 1,
+            decals: 1,
+        };
+        assert_eq!(light_probe_range(&counts), 3..5);
+
+        let lights = [Some(7), None, Some(9), None, None, Some(4)];
+        let position = |entity| entities.iter().position(|e| *e == entity).unwrap();
+        let mut indices = vec![];
+        let resolved = resolve_cluster_indices(
+            &counts,
+            &entities,
+            &mut indices,
+            |entity| lights[position(entity)],
+            |entity| (position(entity) == 3).then_some(1),
+            |entity| (position(entity) == 4).then_some(0),
+        );
+
+        assert_eq!(indices, [7, 9, 1, 0, 4]);
+        assert_eq!(resolved.point_lights, 1);
+        assert_eq!(resolved.spot_lights, 1);
+        assert_eq!(resolved.reflection_probes, 1);
+        assert_eq!(resolved.irradiance_volumes, 1);
+        assert_eq!(resolved.decals, 1);
     }
 }

@@ -14,10 +14,13 @@
 // See:
 // https://advances.realtimerendering.com/s2006/Mitchell-ShadingInValvesSourceEngine.pdf
 // Slide 28, "Ambient Cube Basis"
+// Sets `found` if an irradiance volume supplies the diffuse light. Otherwise the
+// caller can fall back to the environment map.
 fn irradiance_volume_light(
     world_position: vec3<f32>,
     N: vec3<f32>,
     clusterable_object_index_ranges: ptr<function, ClusterableObjectIndexRanges>,
+    found: ptr<function, bool>,
 ) -> vec3<f32> {
     // Search for an irradiance volume that contains the fragment.
     let query_result = query_light_probe(
@@ -30,6 +33,7 @@ fn irradiance_volume_light(
     if (query_result.texture_index < 0) {
         return vec3(0.0f);
     }
+    *found = true;
 
     // If we're lightmapped, and the irradiance volume contributes no diffuse
     // light, then bail out.
