@@ -30,6 +30,10 @@ pub struct GpuFog {
     bi: Vec3,
     /// Unsigned int representation of the active fog falloff mode
     mode: u32,
+    /// Atmospheric fog only: where the fog begins
+    start: f32,
+    /// Atmospheric fog only: `1 / growth`, or 0 for fog that does not thicken
+    thickening: f32,
 }
 
 // Important: These must be kept in sync with `mesh_view_types.wesl`
@@ -103,6 +107,27 @@ pub fn prepare_fog(
                     directional_light_exponent: fog.directional_light_exponent,
                     be: *extinction,
                     bi: *inscattering,
+                    ..Default::default()
+                },
+                FogFalloff::AtmosphericFrom {
+                    start,
+                    growth,
+                    extinction,
+                    inscattering,
+                } => GpuFog {
+                    mode: GPU_FOG_MODE_ATMOSPHERIC,
+                    base_color: LinearRgba::from(fog.color).to_vec4(),
+                    directional_light_color: LinearRgba::from(fog.directional_light_color)
+                        .to_vec4(),
+                    directional_light_exponent: fog.directional_light_exponent,
+                    be: *extinction,
+                    bi: *inscattering,
+                    start: start.max(0.0),
+                    thickening: if growth.is_finite() && *growth > 0.0 {
+                        1.0 / growth
+                    } else {
+                        0.0
+                    },
                 },
             }
         };

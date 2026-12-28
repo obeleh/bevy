@@ -103,6 +103,9 @@ struct Fog {
     directional_light_exponent: f32,
     bi: vec3<f32>,
     mode: u32,
+    /// Atmospheric fog only: where the fog begins, and 1 / growth
+    start: f32,
+    thickening: f32,
 }
 
 // Important: These must be kept in sync with `fog.rs`

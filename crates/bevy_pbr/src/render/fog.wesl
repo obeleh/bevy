@@ -68,8 +68,11 @@ fn atmospheric_fog(
     scattering: vec3<f32>,
 ) -> vec4<f32> {
     var fog_color = scattering_adjusted_fog_color(fog_params, scattering);
-    let extinction_factor = 1.0 - 1.0 / exp(distance * fog_params.be);
-    let inscattering_factor = 1.0 - 1.0 / exp(distance * fog_params.bi);
+    // `start` and `thickening` are 0 for plain atmospheric fog.
+    let beyond = max(distance - fog_params.start, 0.0);
+    let depth = beyond * (1.0 + beyond * fog_params.thickening);
+    let extinction_factor = 1.0 - 1.0 / exp(depth * fog_params.be);
+    let inscattering_factor = 1.0 - 1.0 / exp(depth * fog_params.bi);
     return vec4<f32>(
         input_color.rgb * (1.0 - extinction_factor * fog_color.a)
             + fog_color.rgb * inscattering_factor * fog_color.a,

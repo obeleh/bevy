@@ -20,6 +20,7 @@ use crate::ViewFogUniformOffset;
 /// - [`FogFalloff::Exponential`]
 /// - [`FogFalloff::ExponentialSquared`]
 /// - [`FogFalloff::Atmospheric`]
+/// - [`FogFalloff::AtmosphericFrom`]
 ///
 /// ## Example
 ///
@@ -303,6 +304,26 @@ pub enum FogFalloff {
         /// **Note:**
         /// This value is not a `Color`, since it affects the channels exponentially in a non-intuitive way.
         /// For artistic control, use the [`FogFalloff::from_visibility_colors()`] convenience method.
+        inscattering: Vec3,
+    },
+
+    /// [`FogFalloff::Atmospheric`] that starts at a distance and thickens with it.
+    ///
+    /// Nothing within `start` world units of the camera is fogged. Beyond it, at `u = distance - start`,
+    /// each channel's optical depth is `density * u * (1.0 + u / growth)`: plain atmospheric fog near the
+    /// start, then fog that thickens faster with distance, like haze seen across a valley. An infinite
+    /// `growth` gives [`FogFalloff::Atmospheric`] shifted out by `start`.
+    ///
+    /// Use it to keep a clear zone around the camera while distant scenery still takes on the colour
+    /// of the air.
+    AtmosphericFrom {
+        /// Distance from the camera where the fog begins.
+        start: f32,
+        /// Distance beyond `start` at which the fog's density has doubled. Must be positive.
+        growth: f32,
+        /// Per-channel extinction density, as in [`FogFalloff::Atmospheric`].
+        extinction: Vec3,
+        /// Per-channel inscattering density, as in [`FogFalloff::Atmospheric`].
         inscattering: Vec3,
     },
 }
