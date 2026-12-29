@@ -12,7 +12,7 @@ use bevy_platform::collections::HashSet;
 use bevy_render::{
     camera::ExtractedCamera,
     extract_component::ExtractComponent,
-    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
+    render_phase::{BinnedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases},
     view::{ExtractedView, RetainedViewEntity, ViewTarget},
     RenderApp,
 };
@@ -115,11 +115,11 @@ pub fn direct_ui(
         && world
             .resource::<ViewBinnedRenderPhases<Opaque2d>>()
             .get(key)
-            .is_some_and(|p| p.is_empty())
+            .is_some_and(BinnedRenderPhase::is_empty)
         && world
             .resource::<ViewBinnedRenderPhases<AlphaMask2d>>()
             .get(key)
-            .is_some_and(|p| p.is_empty())
+            .is_some_and(BinnedRenderPhase::is_empty)
         && world
             .resource::<ViewSortedRenderPhases<Transparent2d>>()
             .contains_key(key)
