@@ -17,6 +17,7 @@ accesskit_unix = [
   "accesskit_winit/accesskit_unix",
   "accesskit_winit/async-io",
   "bevy_tasks/async-io",
+  "dep:zbus",
 ]
 
 serialize = [
@@ -70,6 +71,11 @@ accesskit_winit = { version = "0.33", default-features = false, features = [
 approx = { version = "0.5", default-features = false }
 accesskit = "0.24"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+# Match accesskit_winit's Unix targets. The workspace's Rust 1.85 fallback
+# otherwise selects zbus 5.13 for accesskit_unix (RUSTSEC-2026-0724).
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+zbus = { version = "5.19.1", default-features = false, optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 bevy_android = { path = "../bevy_android", version = "0.20.1", default-features = false }
