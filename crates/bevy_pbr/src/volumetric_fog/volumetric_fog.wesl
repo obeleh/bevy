@@ -268,6 +268,13 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 density = 0.0;
             }
 
+            // Transparent voxels neither scatter nor attenuate light.
+            // Avoid a cascade lookup and shadow sample in empty space.
+            @if(DENSITY_TEXTURE)
+            if (density == 0.0) {
+                continue;
+            }
+
             // Calculate absorption (amount of light absorbed by the fog) and
             // out-scattering (amount of light the fog scattered away).
             let sample_attenuation = exp(-step_size_world * density * (absorption + scattering));
@@ -363,6 +370,12 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             } else {
                 density = 0.0;
             }
+
+        // Empty voxels need no cluster lookups or shadow samples.
+        @if(DENSITY_TEXTURE)
+        if (density == 0.0) {
+            continue;
+        }
 
         var sample_color = vec3(0.0);
 
