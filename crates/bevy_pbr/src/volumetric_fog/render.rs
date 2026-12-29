@@ -10,18 +10,18 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::{Has, With},
-    world::World,
     resource::Resource,
     system::{Commands, Local, Query, Res, ResMut},
+    world::World,
 };
 use bevy_image::Image;
 use bevy_light::{DirectionalLight, FogVolume, VolumetricFog, VolumetricLight};
 use bevy_math::{vec4, Affine3A, Mat4, Vec3, Vec3A, Vec4};
 use bevy_mesh::{Mesh, MeshVertexBufferLayoutRef};
 use bevy_render::{
+    camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
-    camera::ExtractedCamera,
     render_asset::RenderAssets,
     render_resource::{
         binding_types::{
