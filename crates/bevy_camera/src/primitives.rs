@@ -292,8 +292,8 @@ impl Frustum {
             return false;
         }
         // Only planes touching or excluding the center need an exact box projection.
-        let mut mask =
-            sides.cmple(Vec4::ZERO).bitmask() | (u32::from(near <= 0.0) << ViewFrustum::NEAR_PLANE_IDX);
+        let mut mask = sides.cmple(Vec4::ZERO).bitmask()
+            | (u32::from(near <= 0.0) << ViewFrustum::NEAR_PLANE_IDX);
         let distances = [sides.x, sides.y, sides.z, sides.w, near];
         while mask != 0 {
             let i = mask.trailing_zeros() as usize;
