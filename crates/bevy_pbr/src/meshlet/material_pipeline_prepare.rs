@@ -129,6 +129,9 @@ pub fn prepare_material_meshlet_meshes_main_opaque_pass(
             ShadowFilteringMethod::Gaussian => {
                 view_key |= MeshPipelineKey::SHADOW_FILTER_METHOD_GAUSSIAN;
             }
+            ShadowFilteringMethod::Gaussian3x3 => {
+                view_key |= MeshPipelineKey::SHADOW_FILTER_METHOD_GAUSSIAN_3X3;
+            }
             ShadowFilteringMethod::Temporal => {
                 view_key |= MeshPipelineKey::SHADOW_FILTER_METHOD_TEMPORAL;
             }
