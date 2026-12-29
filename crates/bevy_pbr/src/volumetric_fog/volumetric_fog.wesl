@@ -260,7 +260,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         marched = true;
 
         // In homogeneous air only the shadow varies along the ray. Factor
-        // out the light colour, phase and extinction. If the total optical
+        // out the light color, phase and extinction. If the total optical
         // depth is below six the ordinary 0.001 early exit cannot trigger.
         @if(!DENSITY_TEXTURE && !ATMOSPHERE) {
             let extinction = density_factor * (absorption + scattering);
