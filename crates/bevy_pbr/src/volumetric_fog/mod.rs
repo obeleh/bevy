@@ -35,7 +35,7 @@ use bevy_core_pipeline::{
     core_3d::prepare_core_3d_depth_textures,
     schedule::{Core3d, Core3dSystems},
 };
-use bevy_ecs::{resource::Resource, schedule::IntoScheduleConfigs as _};
+use bevy_ecs::{component::Component, resource::Resource, schedule::IntoScheduleConfigs as _};
 use bevy_light::FogVolume;
 use bevy_math::{Vec2, Vec3};
 use bevy_mesh::{Mesh, Meshable};
@@ -50,6 +50,13 @@ use render::{volumetric_fog, VolumetricFogPipeline, VolumetricFogUniformBuffer};
 use crate::{volumetric_fog::render::init_volumetric_fog_pipeline, MeshPipelineSystems};
 
 pub mod render;
+
+/// Override the camera's raymarch step count for one [`FogVolume`].
+///
+/// This lets a dense smoke plume use more samples than the uniform
+/// haze around it. Removing the component restores the camera setting.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct FogVolumeSteps(pub core::num::NonZeroU32);
 
 /// A plugin that implements volumetric fog.
 pub struct VolumetricFogPlugin;
