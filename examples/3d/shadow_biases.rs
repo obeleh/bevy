@@ -213,6 +213,10 @@ fn cycle_filter_methods(
             let filter_method_string;
             *filter_method = match *filter_method {
                 ShadowFilteringMethod::Hardware2x2 => {
+                    filter_method_string = "Gaussian3x3".to_string();
+                    ShadowFilteringMethod::Gaussian3x3
+                }
+                ShadowFilteringMethod::Gaussian3x3 => {
                     filter_method_string = "Gaussian".to_string();
                     ShadowFilteringMethod::Gaussian
                 }
