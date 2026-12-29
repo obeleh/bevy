@@ -51,12 +51,19 @@ use crate::{volumetric_fog::render::init_volumetric_fog_pipeline, MeshPipelineSy
 
 pub mod render;
 
-/// Override the camera's raymarch step count for one [`FogVolume`].
+/// Override the camera's raymarch settings for one [`FogVolume`].
 ///
 /// This lets a dense smoke plume use more samples than the uniform
 /// haze around it. Removing the component restores the camera setting.
-#[derive(Component, Clone, Copy, Debug)]
-pub struct FogVolumeSteps(pub core::num::NonZeroU32);
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FogVolumeSteps {
+    /// Spread all samples between entry and the first visible surface.
+    Uniform(core::num::NonZeroU32),
+    /// Keep a fixed spacing for each ray through the full volume. Clip
+    /// the last interval at opaque geometry and stop. A changing depth
+    /// behind dense smoke then leaves all earlier sample positions alone.
+    Fixed(core::num::NonZeroU32),
+}
 
 /// A plugin that implements volumetric fog.
 pub struct VolumetricFogPlugin;

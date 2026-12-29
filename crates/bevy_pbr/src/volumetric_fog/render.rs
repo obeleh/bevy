@@ -171,6 +171,7 @@ pub struct VolumetricFogUniform {
     scattering_asymmetry: f32,
     light_intensity: f32,
     jitter_strength: f32,
+    fixed_spacing: u32,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
@@ -723,6 +724,12 @@ pub fn prepare_volumetric_fog_uniforms(
                 .transform_vector3a(Vec3A::splat(0.5))
                 .length();
 
+            let (step_count, fixed_spacing) = match steps {
+                None => (volumetric_fog.step_count, false),
+                Some(FogVolumeSteps::Uniform(n)) => (n.get(), false),
+                Some(FogVolumeSteps::Fixed(n)) => (n.get(), true),
+            };
+
             // Write out our uniform.
             let uniform_buffer_offset = writer.write(&VolumetricFogUniform {
                 clip_from_local: hull_clip_from_local,
@@ -732,7 +739,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 light_tint: fog_volume.light_tint.to_linear().to_vec3(),
                 ambient_color: volumetric_fog.ambient_color.to_linear().to_vec3(),
                 ambient_intensity: volumetric_fog.ambient_intensity,
-                step_count: steps.map_or(volumetric_fog.step_count, |steps| steps.0.get()),
+                step_count,
                 bounding_radius,
                 absorption: fog_volume.absorption,
                 scattering: fog_volume.scattering,
@@ -741,6 +748,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 scattering_asymmetry: fog_volume.scattering_asymmetry,
                 light_intensity: fog_volume.light_intensity,
                 jitter_strength: volumetric_fog.jitter,
+                fixed_spacing: u32::from(fixed_spacing),
             });
 
             view_fog_volumes.push(ViewFogVolume {
