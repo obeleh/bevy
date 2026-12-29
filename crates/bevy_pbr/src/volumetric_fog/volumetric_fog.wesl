@@ -66,6 +66,7 @@ struct VolumetricFog {
     scattering_asymmetry: f32,
     light_intensity: f32,
     jitter_strength: f32,
+    fixed_spacing: u32,
 }
 
 @group(1) @binding(0) var<uniform> volumetric_fog: VolumetricFog;
@@ -86,6 +87,18 @@ const FRAC_4_PI: f32 = 0.07957747154594767;
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
+}
+
+// x is the sample distance along the ray, y is the amount of fog it
+// represents. Preserve the usual entry-point rule unless the volume opts
+// into midpoint integration with stable spacing and a clipped last step.
+fn march_interval(index: u32, width: f32, length_limit: f32) -> vec2<f32> {
+    let start = f32(index) * width;
+    if (volumetric_fog.fixed_spacing == 0u) {
+        return vec2(start, width);
+    }
+    let extent = min(width, length_limit - start);
+    return vec2(start + 0.5 * extent, extent);
 }
 
 @vertex
@@ -180,7 +193,11 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4(0.0, 0.0, 0.0, 0.0);
     }
     let inv_step_count = 1.0 / f32(step_count);
-    let step_size_world = ray_length_view * inv_step_count;
+    // Use the same view-depth convention as the existing integration.
+    // Object depth only clips a fixed march. It never stretches its grid.
+    let full_depth = min((t_exit - t_enter) * -Rd_view.z, 2.0 * bounding_radius);
+    let step_width = select(ray_length_view, full_depth, volumetric_fog.fixed_spacing != 0u)
+        * inv_step_count;
 
     let directional_light_count = lights.n_directional_lights;
 
@@ -217,8 +234,8 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     @if(DENSITY_TEXTURE)
     let Ro_uvw = (uvw_from_world * vec4(Ro_world, 1.0)).xyz;
     @if(DENSITY_TEXTURE)
-    let Rd_step_uvw = mat3x3(uvw_from_world[0].xyz, uvw_from_world[1].xyz, uvw_from_world[2].xyz) *
-        (Rd_world * step_size_world);
+    let Rd_uvw = mat3x3(uvw_from_world[0].xyz, uvw_from_world[1].xyz, uvw_from_world[2].xyz) *
+        Rd_world;
 
     for (var light_index = 0u; light_index < directional_light_count; light_index += 1u) {
         // Volumetric lights are all sorted first, so the first time we come to
@@ -242,16 +259,61 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         background_alpha = 1.0;
         marched = true;
 
+        // In homogeneous air only the shadow varies along the ray. Factor
+        // out the light color, phase and extinction. If the total optical
+        // depth is below six the ordinary 0.001 early exit cannot trigger.
+        @if(!DENSITY_TEXTURE && !ATMOSPHERE) {
+            let extinction = density_factor * (absorption + scattering);
+            let cascades = (*light).num_cascades;
+            if (volumetric_fog.fixed_spacing == 0u && ray_length_view * extinction < 6.0 &&
+                    cascades > 0u && cascades <= 4u) {
+                let attenuation = exp(-step_width * extinction);
+                let radiance = (*light).color.rgb * phase *
+                    (fog_color * light_tint * exp(-bounding_radius * extinction) *
+                    scattering * density_factor * step_width * light_intensity * exposure);
+                let last = cascades - 1u;
+                let splits = vec3(
+                    (*light).cascades[0u].far_bound,
+                    (*light).cascades[min(1u, last)].far_bound,
+                    (*light).cascades[min(2u, last)].far_bound,
+                );
+                let far_depth = (*light).cascades[last].far_bound;
+                let origin = Ro_world + depth_offset;
+                let step_world = Rd_world * step_width;
+                let step_depth = -Rd_view.z * step_width;
+                var lit = 0.0;
+                for (var i = 0u; i < step_count; i += 1u) {
+                    let z = start_depth_view + f32(i) * step_depth;
+                    let past = vec3<u32>(vec3(z) >= splits);
+                    let index = min(last, past.x + past.y + past.z);
+                    let P = origin + f32(i) * step_world;
+                    // Directional cascades are orthographic, with clip w = 1.
+                    let p = ((*light).cascades[index].clip_from_world * vec4(P, 1.0)).xyz;
+                    let uv = p.xy * vec2(0.5, -0.5) + vec2(0.5);
+                    let valid = all(abs(p.xy) <= vec2(1.0)) && p.z >= 0.0 && p.z <= 1.0 && z < far_depth;
+                    let layer = i32((*light).depth_texture_base_index + index);
+                    background_alpha *= attenuation;
+                    lit += sample_shadow_map_hardware(uv, p.z, layer) * select(0.0, background_alpha, valid);
+                }
+                accumulated_color += radiance * lit;
+                continue;
+            }
+        }
+
         // Start raymarching.
         for (var step = 0u; step < step_count; step += 1u) {
+            let interval = march_interval(step, step_width, ray_length_view);
+            if (interval.y <= 0.0) {
+                break;
+            }
             // As an optimization, break if we've gotten too dark.
             if (background_alpha < 0.001) {
                 break;
             }
 
             // Calculate where we are in the ray.
-            let P_world = Ro_world + Rd_world * f32(step) * step_size_world;
-            let P_view = start_pos_view + Rd_view * f32(step) * step_size_world;
+            let P_world = Ro_world + Rd_world * interval.x;
+            let P_view = start_pos_view + Rd_view * interval.x;
 
             var density = density_factor;
             // Take the density texture into account, if there is one.
@@ -260,7 +322,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             // but sometimes due to floating point error they can. Handle this
             // case.
             @if(DENSITY_TEXTURE)
-            let P_uvw = Ro_uvw + Rd_step_uvw * f32(step);
+            let P_uvw = Ro_uvw + Rd_uvw * interval.x;
             @if(DENSITY_TEXTURE)
             if (all(P_uvw >= vec3(0.0)) && all(P_uvw <= vec3(1.0))) {
                 density *= textureSampleLevel(density_texture, density_sampler, P_uvw + density_texture_offset, 0.0).r;
@@ -268,9 +330,16 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                 density = 0.0;
             }
 
+            // Transparent voxels neither scatter nor attenuate light.
+            // Avoid a cascade lookup and shadow sample in empty space.
+            @if(DENSITY_TEXTURE)
+            if (density == 0.0) {
+                continue;
+            }
+
             // Calculate absorption (amount of light absorbed by the fog) and
             // out-scattering (amount of light the fog scattered away).
-            let sample_attenuation = exp(-step_size_world * density * (absorption + scattering));
+            let sample_attenuation = exp(-interval.y * density * (absorption + scattering));
 
             // Process absorption and out-scattering.
             background_alpha *= sample_attenuation;
@@ -303,7 +372,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             if (local_light_attenuation != 0.0) {
                 let light_attenuation = exp(-density * bounding_radius * (absorption + scattering));
                 var light_factors_per_step = fog_color * light_tint * light_attenuation *
-                    scattering * density * step_size_world * light_intensity * exposure;
+                    scattering * density * interval.y * light_intensity * exposure;
 
 @if(ATMOSPHERE) {
                 // attenuate by atmospheric scattering
@@ -340,14 +409,18 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
     // Start raymarching.
     for (var step = 0u; step < step_count; step += 1u) {
+        let interval = march_interval(step, step_width, ray_length_view);
+        if (interval.y <= 0.0) {
+            break;
+        }
         // As an optimization, break if we've gotten too dark.
         if (background_alpha < 0.001) {
             break;
         }
 
         // Calculate where we are in the ray.
-        let P_world = Ro_world + Rd_world * f32(step) * step_size_world;
-        let P_view = start_pos_view + Rd_view * f32(step) * step_size_world;
+        let P_world = Ro_world + Rd_world * interval.x;
+        let P_view = start_pos_view + Rd_view * interval.x;
 
         var density = density_factor;
             // Take the density texture into account, if there is one.
@@ -356,13 +429,19 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             // but sometimes due to floating point error they can. Handle this
             // case.
             @if(DENSITY_TEXTURE)
-            let P_uvw = Ro_uvw + Rd_step_uvw * f32(step);
+            let P_uvw = Ro_uvw + Rd_uvw * interval.x;
             @if(DENSITY_TEXTURE)
             if (all(P_uvw >= vec3(0.0)) && all(P_uvw <= vec3(1.0))) {
                 density *= textureSampleLevel(density_texture, density_sampler, P_uvw + density_texture_offset, 0.0).r;
             } else {
                 density = 0.0;
             }
+
+        // Empty voxels need no cluster lookups or shadow samples.
+        @if(DENSITY_TEXTURE)
+        if (density == 0.0) {
+            continue;
+        }
 
         var sample_color = vec3(0.0);
 
@@ -415,7 +494,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
             let light_attenuation = exp(-density * bounding_radius * (absorption + scattering));
             let light_factors_per_step = fog_color * light_tint * light_attenuation *
-                scattering * density * step_size_world * light_intensity * exposure;
+                scattering * density * interval.y * light_intensity * exposure;
 
             // Modulate the factor we calculated above by the phase, fog color,
             // light color, light tint.
@@ -427,7 +506,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
         // Calculate absorption (amount of light absorbed by the fog) and
         // out-scattering (amount of light the fog scattered away).
-        let sample_attenuation = exp(-step_size_world * density * (absorption + scattering));
+        let sample_attenuation = exp(-interval.y * density * (absorption + scattering));
 
         // Process absorption and out-scattering.
         background_alpha *= sample_attenuation;
@@ -438,19 +517,23 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if (!marched) {
         background_alpha = 1.0;
         for (var step = 0u; step < step_count; step += 1u) {
+            let interval = march_interval(step, step_width, ray_length_view);
+            if (interval.y <= 0.0) {
+                break;
+            }
             if (background_alpha < 0.001) {
                 break;
             }
             var density = density_factor;
             @if(DENSITY_TEXTURE)
-            let P_uvw = Ro_uvw + Rd_step_uvw * f32(step);
+            let P_uvw = Ro_uvw + Rd_uvw * interval.x;
             @if(DENSITY_TEXTURE)
             if (all(P_uvw >= vec3(0.0)) && all(P_uvw <= vec3(1.0))) {
                 density *= textureSampleLevel(density_texture, density_sampler, P_uvw + density_texture_offset, 0.0).r;
             } else {
                 density = 0.0;
             }
-            background_alpha *= exp(-step_size_world * density * (absorption + scattering));
+            background_alpha *= exp(-interval.y * density * (absorption + scattering));
         }
     }
 }

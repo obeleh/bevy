@@ -314,7 +314,7 @@ pub enum FogFalloff {
     /// start, then fog that thickens faster with distance, like haze seen across a valley. An infinite
     /// `growth` gives [`FogFalloff::Atmospheric`] shifted out by `start`.
     ///
-    /// Use it to keep a clear zone around the camera while distant scenery still takes on the colour
+    /// Use it to keep a clear zone around the camera while distant scenery still takes on the color
     /// of the air.
     AtmosphericFrom {
         /// Distance from the camera where the fog begins.

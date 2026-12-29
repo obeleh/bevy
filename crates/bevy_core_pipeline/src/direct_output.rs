@@ -12,17 +12,18 @@ use bevy_platform::collections::HashSet;
 use bevy_render::{
     camera::ExtractedCamera,
     extract_component::ExtractComponent,
-    render_phase::{ViewBinnedRenderPhases, ViewSortedRenderPhases},
+    render_phase::{BinnedRenderPhase, ViewBinnedRenderPhases, ViewSortedRenderPhases},
     view::{ExtractedView, RetainedViewEntity, ViewTarget},
     RenderApp,
 };
 
 /// Opt into rendering directly to a dedicated output when compatible.
 ///
-/// The camera must own its entire target and have no custom passes or
-/// post-processing that read the intermediate color, MSAA samples or depth.
-/// Use on a forward MSAA camera targeting an image, or a single-sample
-/// 2D camera with a UI overlay. Do not combine with camera stacking.
+/// The camera must own its entire target. Use on a forward MSAA camera
+/// targeting an image, a single-sample image camera whose final pass is
+/// SMAA, or a single-sample 2D camera with a UI overlay. Do not combine
+/// with camera stacking or effects that need the intermediate color,
+/// MSAA samples or depth after the direct pass.
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct DirectOutput;
@@ -60,6 +61,19 @@ fn compatible(
         && camera.physical_target_size.is_some_and(|s| {
             s.x == target.main_texture().width() && s.y == target.main_texture().height()
         })
+}
+
+/// A full-screen final effect may write straight into a dedicated image.
+/// Only claim the output attachment after all of the effect's pipelines
+/// are ready, so the regular upscaling pass can still run during warmup.
+pub fn final_image_pass(world: &World, entity: Entity, target: &ViewTarget) -> bool {
+    let Some(camera) = world.get::<ExtractedCamera>(entity) else {
+        return false;
+    };
+    compatible(world, entity, camera, target)
+        && matches!(&camera.target, Some(NormalizedRenderTarget::Image(_)))
+        && target.sampled_main_texture().is_none()
+        && !target.needs_present()
 }
 
 /// Whether a 3D MSAA view can resolve its main pass straight into the
@@ -101,11 +115,11 @@ pub fn direct_ui(
         && world
             .resource::<ViewBinnedRenderPhases<Opaque2d>>()
             .get(key)
-            .is_some_and(|p| p.is_empty())
+            .is_some_and(BinnedRenderPhase::is_empty)
         && world
             .resource::<ViewBinnedRenderPhases<AlphaMask2d>>()
             .get(key)
-            .is_some_and(|p| p.is_empty())
+            .is_some_and(BinnedRenderPhase::is_empty)
         && world
             .resource::<ViewSortedRenderPhases<Transparent2d>>()
             .contains_key(key)

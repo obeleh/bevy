@@ -249,6 +249,25 @@ fn search_for_blockers_in_shadow_map(
     return sum.x / sum.y;
 }
 
+// Group adjacent texels and use the linear comparison sampler to apply
+// both weights in each group. The weights on each axis sum to four.
+fn sample_shadow_map_gaussian_3x3(light_local: vec2<f32>, depth: f32, array_index: i32) -> f32 {
+    let size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    let coord = light_local * size - vec2(0.5);
+    let g = fract(coord);
+    let origin = floor(coord) + vec2(0.5);
+    // Fold a separable [1 2 1] filter into four bilinear comparisons.
+    let a = vec2(3.0) - 2.0 * g;
+    let b = vec2(1.0) + 2.0 * g;
+    let lo = (origin - (vec2(1.0) - g) / a) / size;
+    let hi = (origin + vec2(1.0) + g / b) / size;
+    let x = a.x * sample_shadow_map_hardware(lo, depth, array_index)
+        + b.x * sample_shadow_map_hardware(vec2(hi.x, lo.y), depth, array_index);
+    let y = a.x * sample_shadow_map_hardware(vec2(lo.x, hi.y), depth, array_index)
+        + b.x * sample_shadow_map_hardware(hi, depth, array_index);
+    return (x * a.y + y * b.y) * 0.0625;
+}
+
 fn sample_shadow_map(
     light_local: vec2<f32>,
     depth: f32,
@@ -256,7 +275,9 @@ fn sample_shadow_map(
     frag_coord_xy: vec2<f32>,
     texel_size: f32,
 ) -> f32 {
-    @if(SHADOW_FILTER_METHOD_GAUSSIAN)
+    @if(SHADOW_FILTER_METHOD_GAUSSIAN_3X3)
+    return sample_shadow_map_gaussian_3x3(light_local, depth, array_index);
+    @elif(SHADOW_FILTER_METHOD_GAUSSIAN)
     return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
     @elif(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(
@@ -513,7 +534,7 @@ fn sample_shadow_cubemap(
     light_id: u32,
     frag_coord_xy: vec2<f32>,
 ) -> f32 {
-    @if(SHADOW_FILTER_METHOD_GAUSSIAN)
+    @if(SHADOW_FILTER_METHOD_GAUSSIAN || SHADOW_FILTER_METHOD_GAUSSIAN_3X3)
     return sample_shadow_cubemap_gaussian(
         light_local, depth, POINT_SHADOW_SCALE, distance_to_light, light_id);
     @elif(SHADOW_FILTER_METHOD_TEMPORAL)

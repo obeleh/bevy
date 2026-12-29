@@ -315,6 +315,10 @@ pub enum ShadowFilteringMethod {
     ///
     /// [method by Jorge Jimenez for *Call of Duty: Advanced Warfare*]: https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare/
     Temporal,
+    /// Approximates a three-by-three Gaussian kernel with four bilinear
+    /// depth comparisons for directional and spot lights. This is sharper
+    /// than [`Self::Gaussian`]. Point lights retain the Gaussian cube filter.
+    Gaussian3x3,
 }
 
 /// System sets used to run light-related systems.

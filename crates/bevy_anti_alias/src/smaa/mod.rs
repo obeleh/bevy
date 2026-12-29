@@ -44,6 +44,7 @@ use bevy_ecs::{
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
     system::{Commands, Query, Res, ResMut},
+    world::World,
 };
 use bevy_image::{Image, ToExtents};
 use bevy_math::{vec4, Vec4};
@@ -841,6 +842,7 @@ impl SmaaPreset {
 }
 
 pub fn smaa(
+    world: &World,
     view: ViewQuery<(
         &ViewTarget,
         &ViewSmaaPipelines,
@@ -853,6 +855,7 @@ pub fn smaa(
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
+    let entity = view.entity();
     let (
         view_target,
         view_pipelines,
@@ -880,8 +883,25 @@ pub fn smaa(
 
     ctx.command_encoder().push_debug_group("smaa");
 
-    let postprocess = view_target.post_process_write();
-    let (source, destination) = (postprocess.source, postprocess.destination);
+    // Keep the normal ping-pong textures for stacked cameras, HDR,
+    // custom viewports and views with more effects after SMAA.
+    let output = bevy_core_pipeline::direct_output::final_image_pass(world, entity, view_target)
+        .then(|| view_target.out_texture_color_attachment(Some(default())))
+        .flatten();
+    let (source, destination) = if let Some(output) = output {
+        (view_target.main_texture_view(), output)
+    } else {
+        let postprocess = view_target.post_process_write();
+        (
+            postprocess.source,
+            RenderPassColorAttachment {
+                view: postprocess.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: default(),
+            },
+        )
+    };
 
     perform_edge_detection(
         &mut ctx,
@@ -1036,7 +1056,7 @@ fn perform_neighborhood_blending(
     view_smaa_uniform_offset: &SmaaInfoUniformOffset,
     neighborhood_blending_pipeline: &RenderPipeline,
     source: &TextureView,
-    destination: &TextureView,
+    destination: RenderPassColorAttachment<'_>,
 ) {
     let postprocess_bind_group = ctx.render_device().create_bind_group(
         None,
@@ -1050,12 +1070,7 @@ fn perform_neighborhood_blending(
 
     let pass_descriptor = RenderPassDescriptor {
         label: Some("SMAA neighborhood blending pass"),
-        color_attachments: &[Some(RenderPassColorAttachment {
-            view: destination,
-            depth_slice: None,
-            resolve_target: None,
-            ops: default(),
-        })],
+        color_attachments: &[Some(destination)],
         depth_stencil_attachment: None,
         timestamp_writes: None,
         occlusion_query_set: None,

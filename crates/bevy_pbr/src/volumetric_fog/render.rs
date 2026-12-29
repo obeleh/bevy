@@ -10,18 +10,18 @@ use bevy_ecs::{
     component::Component,
     entity::Entity,
     query::{Has, With},
-    world::World,
     resource::Resource,
     system::{Commands, Local, Query, Res, ResMut},
+    world::World,
 };
 use bevy_image::Image;
 use bevy_light::{DirectionalLight, FogVolume, VolumetricFog, VolumetricLight};
 use bevy_math::{vec4, Affine3A, Mat4, Vec3, Vec3A, Vec4};
 use bevy_mesh::{Mesh, MeshVertexBufferLayoutRef};
 use bevy_render::{
+    camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     mesh::{allocator::MeshAllocator, RenderMesh, RenderMeshBufferInfo},
-    camera::ExtractedCamera,
     render_asset::RenderAssets,
     render_resource::{
         binding_types::{
@@ -48,7 +48,7 @@ use bitflags::bitflags;
 
 use crate::{MeshPipelineViewLayoutKey, MeshPipelineViewLayouts, MeshViewBindGroup, ViewKeyCache};
 
-use super::FogAssets;
+use super::{FogAssets, FogVolumeSteps};
 
 bitflags! {
     /// Flags that describe the bind group layout used to render volumetric fog.
@@ -171,6 +171,7 @@ pub struct VolumetricFogUniform {
     scattering_asymmetry: f32,
     light_intensity: f32,
     jitter_strength: f32,
+    fixed_spacing: u32,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
@@ -255,7 +256,14 @@ pub fn init_volumetric_fog_pipeline(
 pub fn extract_volumetric_fog(
     mut commands: Commands,
     view_targets: Extract<Query<(RenderEntity, &VolumetricFog)>>,
-    fog_volumes: Extract<Query<(RenderEntity, &FogVolume, &GlobalTransform)>>,
+    fog_volumes: Extract<
+        Query<(
+            RenderEntity,
+            &FogVolume,
+            &GlobalTransform,
+            Option<&FogVolumeSteps>,
+        )>,
+    >,
     volumetric_lights: Extract<Query<(RenderEntity, &VolumetricLight, Has<DirectionalLight>)>>,
 ) {
     commands.insert_resource(VolumetricPointLights(
@@ -286,12 +294,16 @@ pub fn extract_volumetric_fog(
             .insert(*volumetric_fog);
     }
 
-    for (entity, fog_volume, fog_transform) in fog_volumes.iter() {
-        commands
+    for (entity, fog_volume, fog_transform, steps) in fog_volumes.iter() {
+        let mut volume = commands
             .get_entity(entity)
-            .expect("Fog volume entity wasn't synced.")
-            .insert((*fog_volume).clone())
-            .insert(*fog_transform);
+            .expect("Fog volume entity wasn't synced.");
+        volume.insert((fog_volume.clone(), *fog_transform));
+        if let Some(steps) = steps {
+            volume.insert(*steps);
+        } else {
+            volume.remove::<FogVolumeSteps>();
+        }
     }
 
     for (entity, volumetric_light, _) in volumetric_lights.iter() {
@@ -666,14 +678,14 @@ pub fn prepare_volumetric_fog_uniforms(
     mut commands: Commands,
     mut volumetric_lighting_uniform_buffer: ResMut<VolumetricFogUniformBuffer>,
     view_targets: Query<(Entity, &ExtractedView, &VolumetricFog)>,
-    fog_volumes: Query<(Entity, &FogVolume, &GlobalTransform)>,
+    fog_volumes: Query<(&FogVolume, &GlobalTransform, Option<&FogVolumeSteps>)>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut local_from_world_matrices: Local<Vec<Affine3A>>,
 ) {
     // Do this up front to avoid O(n^2) matrix inversion.
     local_from_world_matrices.clear();
-    for (_, _, fog_transform) in fog_volumes.iter() {
+    for (_, fog_transform, _) in fog_volumes.iter() {
         local_from_world_matrices.push(fog_transform.affine().inverse());
     }
 
@@ -690,7 +702,7 @@ pub fn prepare_volumetric_fog_uniforms(
 
         let mut view_fog_volumes = vec![];
 
-        for ((_, fog_volume, _), local_from_world) in
+        for ((fog_volume, _, steps), local_from_world) in
             fog_volumes.iter().zip(local_from_world_matrices.iter())
         {
             // Calculate the transforms to and from 1×1×1 local space.
@@ -712,6 +724,12 @@ pub fn prepare_volumetric_fog_uniforms(
                 .transform_vector3a(Vec3A::splat(0.5))
                 .length();
 
+            let (step_count, fixed_spacing) = match steps {
+                None => (volumetric_fog.step_count, false),
+                Some(FogVolumeSteps::Uniform(n)) => (n.get(), false),
+                Some(FogVolumeSteps::Fixed(n)) => (n.get(), true),
+            };
+
             // Write out our uniform.
             let uniform_buffer_offset = writer.write(&VolumetricFogUniform {
                 clip_from_local: hull_clip_from_local,
@@ -721,7 +739,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 light_tint: fog_volume.light_tint.to_linear().to_vec3(),
                 ambient_color: volumetric_fog.ambient_color.to_linear().to_vec3(),
                 ambient_intensity: volumetric_fog.ambient_intensity,
-                step_count: volumetric_fog.step_count,
+                step_count,
                 bounding_radius,
                 absorption: fog_volume.absorption,
                 scattering: fog_volume.scattering,
@@ -730,6 +748,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 scattering_asymmetry: fog_volume.scattering_asymmetry,
                 light_intensity: fog_volume.light_intensity,
                 jitter_strength: volumetric_fog.jitter,
+                fixed_spacing: u32::from(fixed_spacing),
             });
 
             view_fog_volumes.push(ViewFogVolume {
