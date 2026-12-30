@@ -646,7 +646,10 @@ fn listen_for_ime_input_when_text_input_focused(
     // The IME should be enabled whenever an EditableText is focused and editable,
     // even if the IME isn't currently composing (i.e. there's no preedit text).
     // The field here is about "should" we accept IME input, not "are we currently" accepting IME input
-    window.ime_enabled = editable_text_focused;
+    // A redundant write makes the window backend query the current monitor every frame.
+    if window.ime_enabled != editable_text_focused {
+        window.ime_enabled = editable_text_focused;
+    }
 }
 
 /// Observer that clears in-progress IME composition and
@@ -834,6 +837,38 @@ mod tests {
     use bevy_math::Rect;
     use bevy_picking::{events::DragEntry, pointer::PointerId};
     use core::time::Duration;
+
+    #[test]
+    fn ime_only_marks_the_window_changed_when_focus_requires_it() {
+        let mut app = App::new();
+        app.init_resource::<InputFocus>()
+            .add_systems(Update, listen_for_ime_input_when_text_input_focused);
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow))
+            .id();
+        let field = app.world_mut().spawn(TextInput).id();
+        let state = |app: &App| {
+            let window = app.world().entity(window).get_ref::<Window>().unwrap();
+            (window.ime_enabled, window.last_changed())
+        };
+
+        app.update();
+        let idle = state(&app);
+        app.update();
+        assert_eq!(state(&app), idle);
+
+        app.insert_resource(InputFocus::from_entity(field));
+        app.update();
+        let focused = state(&app);
+        assert!(focused.0);
+        app.update();
+        assert_eq!(state(&app), focused);
+
+        app.world_mut().resource_mut::<InputFocus>().clear();
+        app.update();
+        assert!(!state(&app).0);
+    }
 
     #[test]
     fn steam_osk_unidentified_keys_insert_produced_text() {
