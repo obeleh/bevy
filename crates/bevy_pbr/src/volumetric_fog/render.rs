@@ -172,6 +172,7 @@ pub struct VolumetricFogUniform {
     light_intensity: f32,
     jitter_strength: f32,
     fixed_spacing: u32,
+    ambient_radiance: Vec3,
 }
 
 /// Specifies the offset within the [`VolumetricFogUniformBuffer`] of the
@@ -749,6 +750,7 @@ pub fn prepare_volumetric_fog_uniforms(
                 light_intensity: fog_volume.light_intensity,
                 jitter_strength: volumetric_fog.jitter,
                 fixed_spacing: u32::from(fixed_spacing),
+                ambient_radiance: fog_volume.ambient_radiance.to_linear().to_vec3(),
             });
 
             view_fog_volumes.push(ViewFogVolume {

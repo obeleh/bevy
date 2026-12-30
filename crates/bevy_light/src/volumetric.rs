@@ -142,6 +142,11 @@ pub struct FogVolume {
     ///
     /// The default value is 1.0, which results in no adjustment.
     pub light_intensity: f32,
+
+    /// Diffuse fill radiance in scene-linear units, before camera exposure.
+    /// The volume contributes this light in proportion to its optical opacity.
+    /// This approximates scattered indirect light, including in shadows.
+    pub ambient_radiance: Color,
 }
 
 impl Default for FogVolume {
@@ -156,6 +161,7 @@ impl Default for FogVolume {
             fog_color: Color::WHITE,
             light_tint: Color::WHITE,
             light_intensity: 1.0,
+            ambient_radiance: Color::BLACK,
         }
     }
 }
