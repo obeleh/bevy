@@ -90,7 +90,7 @@ use bevy_render::{
         StorageBuffer, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
         UninitBufferVec, VertexAttribute, VertexStepMode,
     },
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{PassEncoder, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     sync_world::{MainEntity, MainEntityHashMap, MainEntityHashSet, RenderEntity},
     texture::{CachedTexture, TextureCache},
     view::{ExtractedView, ViewUniform, ViewUniformOffset, ViewUniforms},
@@ -881,7 +881,7 @@ fn cluster_on_gpu(
         return;
     };
 
-    let command_encoder = render_context.command_encoder();
+    let command_encoder = &mut render_context.pass_encoder();
     command_encoder.push_debug_group("clustering");
 
     // Pass 1: Z slicing.
@@ -962,7 +962,7 @@ fn cluster_on_gpu(
 
     /// Runs the Z slicing pass (step 1).
     fn run_clustering_z_slicing_pass(
-        command_encoder: &mut CommandEncoder,
+        command_encoder: &mut PassEncoder,
         clustering_z_slicing_pipeline: &ComputePipeline,
         clustering_z_slicing_bind_group: &BindGroup,
         clustering_cluster_metadata_buffer: &StorageBuffer<ClusterMetadata>,
@@ -1001,7 +1001,7 @@ fn cluster_on_gpu(
     /// The `populate_pass` parameter specifies whether this is a count pass
     /// (false) or a populate pass (true).
     fn run_clustering_rasterization_pass(
-        command_encoder: &mut CommandEncoder,
+        command_encoder: &mut PassEncoder,
         clustering_render_pipeline: &RenderPipeline,
         clustering_bind_group: &BindGroup,
         view_gpu_clustering_buffers: &ViewGpuClusteringBuffers,
@@ -1078,7 +1078,7 @@ fn cluster_on_gpu(
     /// The `global_pass` parameter specifies whether this is the local pass
     /// (false) or the global pass (true).
     fn run_clustering_allocation_pass(
-        command_encoder: &mut CommandEncoder,
+        command_encoder: &mut PassEncoder,
         clustering_allocation_pipeline: &ComputePipeline,
         view_clustering_bind_groups: &ViewClusteringBindGroups,
         view_lights_uniform_offset: &ViewLightsUniformOffset,

@@ -2978,9 +2978,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     // the per-frame buffers, so the earlier faces' draws may follow it.
     let mut continued = ctx.continue_group(world.resource::<PendingCommandBuffers>(), group);
     let mut render_pass = match continued.as_deref_mut() {
-        Some(encoder) => {
-            TrackedRenderPass::new(ctx.render_device(), encoder.begin_render_pass(&descriptor))
-        }
+        Some(encoder) => ctx.begin_tracked_render_pass_on(encoder, &descriptor),
         None => {
             ctx.group_encoder(group);
             ctx.begin_tracked_render_pass(descriptor)

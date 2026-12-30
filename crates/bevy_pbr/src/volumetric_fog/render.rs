@@ -476,7 +476,7 @@ pub fn volumetric_fog(
             multiview_mask: None,
         };
 
-        let command_encoder = ctx.command_encoder();
+        let command_encoder = &mut ctx.pass_encoder();
         let mut render_pass = command_encoder.begin_render_pass(&render_pass_descriptor);
 
         render_pass.set_vertex_buffer(0, *vertex_buffer_slice.buffer.slice(..));
