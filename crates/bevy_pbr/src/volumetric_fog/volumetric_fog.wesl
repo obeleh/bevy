@@ -67,6 +67,7 @@ struct VolumetricFog {
     light_intensity: f32,
     jitter_strength: f32,
     fixed_spacing: u32,
+    ambient_radiance: vec3<f32>,
 }
 
 @group(1) @binding(0) var<uniform> volumetric_fog: VolumetricFog;
@@ -538,9 +539,11 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
 }
 
-    // We're done! Return the color with alpha so it can be blended onto the
-    // render target.
-    return vec4(accumulated_color, 1.0 - background_alpha);
+    // The integral of a uniform source over the fog's extinction is its
+    // radiance times the total opacity, even when geometry clips the ray.
+    let opacity = 1.0 - background_alpha;
+    accumulated_color += volumetric_fog.ambient_radiance * exposure * opacity;
+    return vec4(accumulated_color, opacity);
 }
 
 fn fetch_point_shadow_without_normal(light_id: u32, frag_position: vec4<f32>, frag_coord_xy: vec2<f32>) -> f32 {
