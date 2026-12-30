@@ -878,6 +878,15 @@ fn apply_fog(
     // fog shape that looks a bit fake
     let distance = length(view_to_world);
 
+    // Before the fog starts, neither extinction nor in-scattering
+    // can affect the surface. Avoid sampling the shadow maps again.
+    if (fog_params.mode == mesh_view_types::FOG_MODE_LINEAR &&
+            fog_params.be.y > fog_params.be.x && distance <= fog_params.be.x)
+        || (fog_params.mode == mesh_view_types::FOG_MODE_ATMOSPHERIC &&
+            distance <= fog_params.start) {
+        return input_color;
+    }
+
     // Calculate view_z for shadow cascade selection
     let view_pos = view_transformations::position_world_to_view(fragment_world_position);
     let view_z = view_pos.z;
