@@ -106,7 +106,7 @@ pub fn upscaling(
         // we need to do some work on the swapchain to avoid uninitialized-drawable
         // artifacts (a pink/magenta screen) on Metal platforms
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        ctx.pass_encoder().begin_render_pass(&pass_descriptor);
         return;
     };
 
@@ -115,7 +115,8 @@ pub fn upscaling(
     let time_span = diagnostics.time_span(ctx.command_encoder(), "upscaling");
 
     {
-        let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        let mut encoder = ctx.pass_encoder();
+        let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
 
         if let Some(camera) = camera
             && let Some(viewport) = &camera.viewport

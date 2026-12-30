@@ -5,6 +5,8 @@
 mod erased_render_asset_diagnostic_plugin;
 pub(crate) mod internal;
 mod mesh_allocator_diagnostic_plugin;
+#[cfg(feature = "trace")]
+mod pass_timestamps;
 mod render_asset_diagnostic_plugin;
 #[cfg(feature = "tracing-tracy")]
 mod tracy_gpu;
@@ -26,6 +28,8 @@ use crate::{
 };
 
 use self::internal::{sync_diagnostics, Pass, RenderDiagnosticsMutex, WriteTimestamp};
+#[cfg(feature = "trace")]
+pub use self::pass_timestamps::{GpuPassTiming, GpuPassTimings};
 pub use self::{
     erased_render_asset_diagnostic_plugin::ErasedRenderAssetDiagnosticPlugin,
     internal::DiagnosticsRecorder, mesh_allocator_diagnostic_plugin::MeshAllocatorDiagnosticPlugin,

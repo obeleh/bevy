@@ -84,7 +84,8 @@ pub fn cas(
     let time_span = diagnostics.time_span(ctx.command_encoder(), "contrast_adaptive_sharpening");
 
     {
-        let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        let mut encoder = ctx.pass_encoder();
+        let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
         let pass_span = diagnostics.pass_span(&mut render_pass, "contrast_adaptive_sharpening");
 
         render_pass.set_pipeline(pipeline);

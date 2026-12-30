@@ -119,6 +119,6 @@ pub fn main_transparent_pass_3d(
             multiview_mask: None,
         };
 
-        ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        ctx.pass_encoder().begin_render_pass(&pass_descriptor);
     }
 }

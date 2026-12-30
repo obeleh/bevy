@@ -304,7 +304,9 @@ jobs:
             target/
       - uses: ./.github/actions/install-rust
         with:
-          channel: nightly
+          # The 2026-12-30 nightly rejects bevy_reflect's existing lint
+          # expectations for Option and Result. Keep -D warnings for this check.
+          channel: nightly-2026-10-15
           components: rust-src
           target: wasm32-unknown-unknown
       - name: Check wasm

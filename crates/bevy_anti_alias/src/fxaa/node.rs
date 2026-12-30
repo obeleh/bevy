@@ -63,7 +63,8 @@ pub fn fxaa(
     let time_span = diagnostics.time_span(ctx.command_encoder(), "fxaa");
 
     {
-        let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+        let mut encoder = ctx.pass_encoder();
+        let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
         let pass_span = diagnostics.pass_span(&mut render_pass, "fxaa");
 
         render_pass.set_pipeline(pipeline);

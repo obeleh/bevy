@@ -677,7 +677,7 @@ impl ViewDepthPyramid {
             (view_size.y + 1).next_power_of_two(),
         );
 
-        let command_encoder = ctx.command_encoder();
+        let command_encoder = &mut ctx.pass_encoder();
         let mut downsample_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
             label: Some(label),
             timestamp_writes: None,

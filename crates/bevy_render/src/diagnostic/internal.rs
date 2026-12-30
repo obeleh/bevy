@@ -1,7 +1,7 @@
 use alloc::{borrow::Cow, sync::Arc};
 use core::{
     ops::{DerefMut, Range},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 use std::thread::{self, ThreadId};
 
@@ -18,11 +18,17 @@ use wgpu::{
 
 use crate::renderer::{wgpu_wrapper, RenderAdapterInfo, RenderDevice, RenderQueue};
 
+#[cfg(feature = "trace")]
+use super::pass_timestamps::{GpuPassTimings, PassCapture};
 use super::RecordDiagnostics;
 
 // buffer offset must be divisible by 256, so this constant must be divisible by 32 (=256/8)
-const MAX_TIMESTAMP_QUERIES: u32 = 256;
+pub(super) const MAX_TIMESTAMP_QUERIES: u32 = 256;
 const MAX_PIPELINE_STATISTICS: u32 = 128;
+
+const MAP_PENDING: u8 = 0;
+const MAP_READY: u8 = 1;
+const MAP_FAILED: u8 = 2;
 
 const TIMESTAMP_SIZE: u64 = 8;
 const PIPELINE_STATISTICS_SIZE: u64 = 40;
@@ -86,6 +92,14 @@ impl DiagnosticsRecorder {
 
     /// Begins recording diagnostics for a new frame.
     pub fn begin_frame(&mut self) {
+        self.collect_completed_frames();
+        self.current_frame_mut().begin();
+    }
+
+    /// Delivers all completed diagnostic callbacks without starting a new frame.
+    /// This does not wait for the GPU. Use after polling the device to collect
+    /// the last samples at the end of a capture.
+    pub fn collect_completed_frames(&mut self) {
         let internal = &mut self.0;
         let mut idx = 0;
         while idx < internal.submitted_frames.len() {
@@ -97,8 +111,50 @@ impl DiagnosticsRecorder {
                 idx += 1;
             }
         }
+    }
 
-        self.current_frame_mut().begin();
+    /// Requests whole-pass GPU timestamps for this frame only. Call after
+    /// [`Self::begin_frame`] and before encoding any passes. The callback
+    /// receives this frame's results even if several frames finish at once.
+    /// Capture the source frame number in the callback, since results can
+    /// arrive out of order. Unsupported devices report that immediately.
+    ///
+    /// Passes begun via [`RenderContext`](crate::renderer::RenderContext)
+    /// share the recorder's existing query budget and asynchronous readback.
+    /// Raw encoder calls bypass this capture. Existing timestamp writes take
+    /// precedence, and skipped or invalid samples are counted separately.
+    ///
+    /// # Panics
+    /// Panics if a capture was already requested for the current frame.
+    #[cfg(feature = "trace")]
+    pub fn capture_pass_timestamps(
+        &mut self,
+        callback: impl FnOnce(GpuPassTimings) + Send + Sync + 'static,
+    ) {
+        let frame = self.current_frame_mut();
+        let capture = PassCapture::new(callback);
+        if frame.timestamps_query_set.is_none() {
+            capture.finish(None, &[], 0.0);
+            return;
+        }
+        assert!(
+            frame.pass_capture.is_none(),
+            "pass timestamps requested twice"
+        );
+        frame.pass_capture = Some(capture);
+    }
+
+    #[cfg(feature = "trace")]
+    pub(crate) fn pass_timestamps(
+        &self,
+        label: Option<&str>,
+        occupied: bool,
+    ) -> Option<(QuerySet, u32)> {
+        let mut frame = self.current_frame_lock();
+        let frame = &mut *frame;
+        let capture = frame.pass_capture.as_mut()?;
+        let first = capture.reserve(&mut frame.num_timestamps, label, occupied)?;
+        Some((frame.timestamps_query_set.as_ref()?.clone(), first))
     }
 
     /// Copies data from [`QuerySet`]'s to a [`Buffer`], after which it can be downloaded to CPU.
@@ -218,6 +274,10 @@ struct FrameData {
     device: Device,
     timestamps_query_set: Option<QuerySet>,
     num_timestamps: u32,
+    #[cfg(feature = "trace")]
+    pass_capture: Option<PassCapture>,
+    #[cfg(feature = "trace")]
+    previous_timestamps: Vec<u64>,
     supports_timestamps_inside_passes: bool,
     supports_timestamps_inside_encoders: bool,
     pipeline_statistics_query_set: Option<QuerySet>,
@@ -230,7 +290,7 @@ struct FrameData {
     open_spans: Vec<SpanRecord>,
     closed_spans: Vec<SpanRecord>,
     value_buffers: Vec<(Buffer, Cow<'static, str>, bool)>,
-    is_mapped: Arc<AtomicBool>,
+    map_state: Arc<AtomicU8>,
     callback: Option<Box<dyn FnOnce(RenderDiagnostics) + Send + Sync + 'static>>,
     #[cfg(feature = "tracing-tracy")]
     tracy_gpu_context: Option<tracy_client::GpuContext>,
@@ -292,6 +352,10 @@ impl FrameData {
             device: wgpu_device.clone(),
             timestamps_query_set,
             num_timestamps: 0,
+            #[cfg(feature = "trace")]
+            pass_capture: None,
+            #[cfg(feature = "trace")]
+            previous_timestamps: Vec::new(),
             supports_timestamps_inside_passes: features
                 .contains(Features::TIMESTAMP_QUERY_INSIDE_PASSES),
             supports_timestamps_inside_encoders: features
@@ -306,7 +370,7 @@ impl FrameData {
             open_spans: Vec::new(),
             closed_spans: Vec::new(),
             value_buffers: Vec::new(),
-            is_mapped: Arc::new(AtomicBool::new(false)),
+            map_state: Arc::new(AtomicU8::new(MAP_PENDING)),
             callback: None,
             #[cfg(feature = "tracing-tracy")]
             tracy_gpu_context,
@@ -558,14 +622,15 @@ impl FrameData {
 
         self.callback = Some(Box::new(callback));
 
-        let is_mapped = self.is_mapped.clone();
+        let map_state = self.map_state.clone();
         read_buffer.slice(..).map_async(MapMode::Read, move |res| {
             if let Err(e) = res {
                 bevy_log::warn!("Failed to download render statistics buffer: {e}");
+                map_state.store(MAP_FAILED, Ordering::Release);
                 return;
             }
 
-            is_mapped.store(true, Ordering::Release);
+            map_state.store(MAP_READY, Ordering::Release);
         });
     }
 
@@ -574,9 +639,21 @@ impl FrameData {
         let Some(read_buffer) = &self.read_buffer else {
             return true;
         };
-        if !self.is_mapped.load(Ordering::Acquire) {
-            // need to wait more
-            return false;
+        match self.map_state.load(Ordering::Acquire) {
+            MAP_PENDING => return false,
+            MAP_FAILED => {
+                // Don't retain failed readbacks (and any captured app state)
+                // forever or deliver their data under a later frame number.
+                self.callback = None;
+                self.value_buffers.clear();
+                #[cfg(feature = "trace")]
+                {
+                    self.pass_capture = None;
+                }
+                self.map_state.store(MAP_PENDING, Ordering::Release);
+                return true;
+            }
+            _ => {}
         }
         let Some(callback) = self.callback.take() else {
             return true;
@@ -590,6 +667,20 @@ impl FrameData {
             .iter()
             .map(|&v| u64::from_le_bytes(v))
             .collect::<Vec<u64>>();
+
+        #[cfg(feature = "trace")]
+        if let Some(capture) = self.pass_capture.take() {
+            capture.finish(
+                Some(&timestamps),
+                &self.previous_timestamps,
+                timestamp_period_ns,
+            );
+            // Preserve the tail if this frame used fewer slots.
+            if self.previous_timestamps.len() < timestamps.len() {
+                self.previous_timestamps.resize(timestamps.len(), 0);
+            }
+            self.previous_timestamps[..timestamps.len()].copy_from_slice(&timestamps);
+        }
 
         let start = self.pipeline_statistics_buffer_offset as usize;
         let len = (self.num_pipeline_statistics as usize) * 40;
@@ -697,7 +788,7 @@ impl FrameData {
 
         drop(data);
         read_buffer.unmap();
-        self.is_mapped.store(false, Ordering::Release);
+        self.map_state.store(MAP_PENDING, Ordering::Release);
 
         true
     }

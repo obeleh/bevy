@@ -983,7 +983,8 @@ fn perform_edge_detection(
         multiview_mask: None,
     };
 
-    let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+    let mut encoder = ctx.pass_encoder();
+    let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
     render_pass.set_pipeline(edge_detection_pipeline);
     render_pass.set_bind_group(0, &postprocess_bind_group, &[**view_smaa_uniform_offset]);
     render_pass.set_bind_group(1, &view_smaa_bind_groups.edge_detection_bind_group, &[]);
@@ -1034,7 +1035,8 @@ fn perform_blending_weight_calculation(
         multiview_mask: None,
     };
 
-    let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+    let mut encoder = ctx.pass_encoder();
+    let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
     render_pass.set_pipeline(blending_weight_calculation_pipeline);
     render_pass.set_bind_group(0, &postprocess_bind_group, &[**view_smaa_uniform_offset]);
     render_pass.set_bind_group(
@@ -1077,7 +1079,8 @@ fn perform_neighborhood_blending(
         multiview_mask: None,
     };
 
-    let mut render_pass = ctx.command_encoder().begin_render_pass(&pass_descriptor);
+    let mut encoder = ctx.pass_encoder();
+    let mut render_pass = encoder.begin_render_pass(&pass_descriptor);
     render_pass.set_pipeline(neighborhood_blending_pipeline);
     render_pass.set_bind_group(0, &postprocess_bind_group, &[**view_smaa_uniform_offset]);
     render_pass.set_bind_group(

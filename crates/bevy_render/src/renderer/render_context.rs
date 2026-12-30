@@ -299,6 +299,78 @@ impl SystemBuffer for RenderContextState {
     }
 }
 
+/// A borrowed command encoder that can record whole-pass GPU timestamps.
+/// Use [`RenderContext::pass_encoder`] in systems that encode multiple passes.
+#[derive(Deref, DerefMut)]
+pub struct PassEncoder<'a> {
+    #[deref]
+    encoder: &'a mut CommandEncoder,
+    #[cfg(feature = "trace")]
+    recorder: Option<&'a DiagnosticsRecorder>,
+}
+
+impl PassEncoder<'_> {
+    /// Begins a render pass, including pass boundary timestamps when requested.
+    #[inline]
+    pub fn begin_render_pass(
+        &mut self,
+        descriptor: &RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'_> {
+        render_pass(
+            self.encoder,
+            descriptor,
+            #[cfg(feature = "trace")]
+            self.recorder,
+        )
+    }
+
+    /// Begins a compute pass, including pass boundary timestamps when requested.
+    #[inline]
+    pub fn begin_compute_pass(
+        &mut self,
+        descriptor: &wgpu::ComputePassDescriptor<'_>,
+    ) -> wgpu::ComputePass<'_> {
+        #[cfg(feature = "trace")]
+        if let Some((set, first)) = self.recorder.and_then(|recorder| {
+            recorder.pass_timestamps(descriptor.label, descriptor.timestamp_writes.is_some())
+        }) {
+            return self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &set,
+                        beginning_of_pass_write_index: Some(first),
+                        end_of_pass_write_index: Some(first + 1),
+                    }),
+                    ..descriptor.clone()
+                });
+        }
+        self.encoder.begin_compute_pass(descriptor)
+    }
+}
+
+#[inline]
+fn render_pass<'a>(
+    encoder: &'a mut CommandEncoder,
+    descriptor: &RenderPassDescriptor<'_>,
+    #[cfg(feature = "trace")] recorder: Option<&DiagnosticsRecorder>,
+) -> wgpu::RenderPass<'a> {
+    #[cfg(feature = "trace")]
+    if let Some((set, first)) = recorder.and_then(|recorder| {
+        recorder.pass_timestamps(descriptor.label, descriptor.timestamp_writes.is_some())
+    }) {
+        return encoder.begin_render_pass(&RenderPassDescriptor {
+            timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                query_set: &set,
+                beginning_of_pass_write_index: Some(first),
+                end_of_pass_write_index: Some(first + 1),
+            }),
+            ..descriptor.clone()
+        });
+    }
+    encoder.begin_render_pass(descriptor)
+}
+
 /// A system parameter that provides access to a command encoder and render device for issuing
 /// rendering commands inside any system running beneath the root [`super::RenderGraph`] schedule in the
 /// [`super::render_system`] system.
@@ -333,6 +405,34 @@ impl<'w, 's> RenderContext<'w, 's> {
         self.state.command_encoder(self.system_name.as_str())
     }
 
+    /// Borrows the current encoder for a series of render or compute passes.
+    /// This preserves the raw encoder path when tracing is compiled out.
+    #[inline]
+    pub fn pass_encoder(&mut self) -> PassEncoder<'_> {
+        self.ensure_device();
+        PassEncoder {
+            encoder: self.state.command_encoder(self.system_name.as_str()),
+            #[cfg(feature = "trace")]
+            recorder: self.diagnostics_recorder.as_deref(),
+        }
+    }
+
+    /// Begins a tracked pass on an encoder returned by [`Self::continue_group`].
+    #[inline]
+    pub fn begin_tracked_render_pass_on<'a>(
+        &self,
+        encoder: &'a mut CommandEncoder,
+        descriptor: &RenderPassDescriptor<'_>,
+    ) -> TrackedRenderPass<'a> {
+        let pass = render_pass(
+            encoder,
+            descriptor,
+            #[cfg(feature = "trace")]
+            self.diagnostics_recorder.as_deref(),
+        );
+        TrackedRenderPass::new(&self.render_device, pass)
+    }
+
     /// Begins a tracked render pass with the given descriptor.
     pub fn begin_tracked_render_pass<'a>(
         &'a mut self,
@@ -347,7 +447,12 @@ impl<'w, 's> RenderContext<'w, 's> {
                 })
         });
 
-        let render_pass = command_encoder.begin_render_pass(&descriptor);
+        let render_pass = render_pass(
+            command_encoder,
+            &descriptor,
+            #[cfg(feature = "trace")]
+            self.diagnostics_recorder.as_deref(),
+        );
         TrackedRenderPass::new(&self.render_device, render_pass)
     }
 
@@ -399,6 +504,8 @@ impl<'w> FlushCommands<'w> {
     pub fn flush(&mut self) {
         let mut buffers = self.pending.finish().peekable();
         if buffers.peek().is_some() {
+            #[cfg(feature = "trace")]
+            let _submit = info_span!("submit_command_buffers").entered();
             self.queue.submit(buffers);
         }
     }

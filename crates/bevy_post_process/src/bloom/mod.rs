@@ -151,7 +151,7 @@ pub fn bloom(
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "bloom");
 
-    let command_encoder = ctx.command_encoder();
+    let command_encoder = &mut ctx.pass_encoder();
     command_encoder.push_debug_group("bloom");
 
     // First downsample pass
