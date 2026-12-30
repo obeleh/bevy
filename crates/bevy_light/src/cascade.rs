@@ -2,7 +2,7 @@
 
 use bevy_camera::{Camera, Projection};
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
-use bevy_math::{ops, Mat4, Vec3A, Vec4};
+use bevy_math::{ops, Mat4, Vec3, Vec3A, Vec4};
 use bevy_reflect::prelude::*;
 use bevy_transform::components::GlobalTransform;
 
@@ -164,6 +164,122 @@ impl From<CascadeShadowConfigBuilder> for CascadeShadowConfig {
     }
 }
 
+/// Draws the last cascade of a [`DirectionalLight`](crate::DirectionalLight)
+/// from a fixed region of the world and refreshes it over several frames.
+///
+/// The cascade covers the sphere at `center` with `radius` instead of
+/// following the camera, so its projection only changes when the light turns
+/// or the region changes. Each frame draws a different `1 / refresh_frames`
+/// share of the casters into a separate texture. The renderer samples the
+/// last completed map until the next one is ready. Static shadows stay exact;
+/// shadows of moving casters in this cascade update every `refresh_frames`
+/// frames. Use it when the whole scene fits within the region, for example a
+/// bounded level.
+#[derive(Component, Clone, Debug, Reflect)]
+#[reflect(Component, Debug, Clone)]
+pub struct FixedFarCascade {
+    /// The centre of the region in world space.
+    pub center: Vec3,
+    /// The radius of the region in world units.
+    pub radius: f32,
+    /// The number of frames over which the casters are drawn.
+    pub refresh_frames: u32,
+    #[reflect(ignore, clone)]
+    state: EntityHashMap<FixedFarState>,
+}
+
+impl FixedFarCascade {
+    /// Covers the sphere at `center` and redraws it over `refresh_frames` frames.
+    pub fn new(center: Vec3, radius: f32, refresh_frames: u32) -> Self {
+        Self {
+            center,
+            radius,
+            refresh_frames,
+            state: EntityHashMap::default(),
+        }
+    }
+
+    /// This frame's work on the cascade of `view`, if it has one.
+    pub fn frame(&self, view: Entity) -> Option<FixedFarFrame> {
+        self.state.get(&view).and_then(FixedFarState::frame)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct FixedFarState {
+    /// The cascade being drawn.
+    build: Option<Cascade>,
+    /// The last completed cascade.
+    front: Option<Cascade>,
+    phase: u32,
+    slices: u32,
+    complete: bool,
+}
+
+impl FixedFarState {
+    fn frame(&self) -> Option<FixedFarFrame> {
+        let build = self.build.as_ref()?;
+        let sampled = if self.complete {
+            build
+        } else {
+            self.front.as_ref()?
+        };
+        Some(FixedFarFrame {
+            phase: self.phase,
+            slices: self.slices,
+            clear: self.phase == 0,
+            complete: self.complete,
+            sampled: sampled.clone(),
+        })
+    }
+
+    /// Moves to the next share. A new projection, such as from a turning
+    /// light, is taken only when a map starts, so every map completes and
+    /// each one is at most `refresh_frames` frames old.
+    fn advance(&mut self, current: Cascade, refresh_frames: u32) {
+        if self.complete {
+            self.front = self.build.take();
+            self.complete = false;
+        } else if self.build.is_some() {
+            self.phase += 1;
+        }
+        if self.build.is_none() {
+            self.build = Some(current);
+            self.phase = 0;
+        }
+        // Without a completed map, draw every caster at once.
+        self.slices = if self.front.is_some() {
+            refresh_frames.max(1)
+        } else {
+            1
+        };
+        self.phase = self.phase.min(self.slices - 1);
+        self.complete = self.phase + 1 >= self.slices;
+    }
+}
+
+/// The part of a [`FixedFarCascade`] drawn this frame.
+#[derive(Clone, Debug)]
+pub struct FixedFarFrame {
+    /// Which share of the casters is drawn.
+    pub phase: u32,
+    /// The number of shares.
+    pub slices: u32,
+    /// Whether this frame starts a new map.
+    pub clear: bool,
+    /// Whether the map is complete after this frame.
+    pub complete: bool,
+    /// The cascade to sample this frame.
+    pub sampled: Cascade,
+}
+
+impl FixedFarFrame {
+    /// Whether `entity` is drawn into the map this frame.
+    pub fn draws(&self, entity: Entity) -> bool {
+        self.slices <= 1 || entity.index_u32() % self.slices == self.phase
+    }
+}
+
 /// A [`DirectionalLight`]'s per-view list of [`Cascade`]s.
 #[derive(Component, Clone, Debug, Default, Reflect)]
 #[reflect(Component, Debug, Default, Clone)]
@@ -201,6 +317,7 @@ pub fn build_directional_light_cascades(
         &DirectionalLight,
         &CascadeShadowConfig,
         &mut Cascades,
+        Option<&mut FixedFarCascade>,
     )>,
 ) {
     let views = views
@@ -214,8 +331,11 @@ pub fn build_directional_light_cascades(
         })
         .collect::<Vec<_>>();
 
-    for (transform, directional_light, cascades_config, mut cascades) in &mut lights {
+    for (transform, directional_light, cascades_config, mut cascades, mut fixed) in &mut lights {
         if !directional_light.shadow_maps_enabled {
+            if let Some(fixed) = fixed.as_mut() {
+                fixed.state.clear();
+            }
             continue;
         }
         cascades.cascades.clear();
@@ -237,7 +357,7 @@ pub fn build_directional_light_cascades(
             let near_bounds = [cascades_config.minimum_distance]
                 .into_iter()
                 .chain(far_bounds.clone().map(|bound| overlap_factor * bound));
-            let view_cascades = near_bounds
+            let mut view_cascades: Vec<Cascade> = near_bounds
                 .zip(far_bounds)
                 .map(|(near_bound, far_bound)| {
                     // Negate bounds as -z is camera forward direction.
@@ -250,9 +370,47 @@ pub fn build_directional_light_cascades(
                     )
                 })
                 .collect();
+            if let Some(fixed) = fixed.as_mut()
+                && let Some(last) = view_cascades.last_mut()
+            {
+                let current = fixed_cascade(
+                    fixed.center,
+                    fixed.radius,
+                    directional_light_shadow_map.size as f32,
+                    world_from_light,
+                );
+                let refresh_frames = fixed.refresh_frames;
+                let state = fixed.state.entry(view_entity).or_default();
+                state.advance(current, refresh_frames);
+                *last = state.build.clone().unwrap();
+            }
             cascades.cascades.insert(view_entity, view_cascades);
         }
+        if let Some(fixed) = fixed.as_mut() {
+            fixed
+                .state
+                .retain(|view, _| views.iter().any(|(entity, ..)| entity == view));
+        }
     }
+}
+
+/// Returns a [`Cascade`] covering the sphere at `center` with `radius`.
+fn fixed_cascade(
+    center: Vec3,
+    radius: f32,
+    cascade_texture_size: f32,
+    world_from_light: Mat4,
+) -> Cascade {
+    let light_from_world = world_from_light.transpose();
+    let center = light_from_world.transform_point3a(center.into());
+    let diameter = (2.0 * radius).ceil();
+    cascade_from_light_bounds(
+        center - Vec3A::splat(0.5 * diameter),
+        center + Vec3A::splat(0.5 * diameter),
+        diameter,
+        cascade_texture_size,
+        world_from_light,
+    )
 }
 
 /// Returns a [`Cascade`] for the frustum defined by `frustum_corners`.
@@ -285,7 +443,24 @@ fn calculate_cascade(
     let body_diagonal = (frustum_corners[0] - frustum_corners[6]).length_squared();
     let far_plane_diagonal = (frustum_corners[4] - frustum_corners[6]).length_squared();
     let cascade_diameter = body_diagonal.max(far_plane_diagonal).sqrt().ceil();
+    cascade_from_light_bounds(
+        min,
+        max,
+        cascade_diameter,
+        cascade_texture_size,
+        world_from_light,
+    )
+}
 
+/// Returns the [`Cascade`] for a light-space box with a square side of
+/// `cascade_diameter`.
+fn cascade_from_light_bounds(
+    min: Vec3A,
+    max: Vec3A,
+    cascade_diameter: f32,
+    cascade_texture_size: f32,
+    world_from_light: Mat4,
+) -> Cascade {
     // NOTE: If we ensure that cascade_texture_size is a power of 2, then as we made cascade_diameter an
     //       integer, cascade_texel_size is then an integer multiple of a power of 2 and can be
     //       exactly represented in a floating point value.
@@ -332,5 +507,86 @@ fn calculate_cascade(
         clip_from_cascade,
         clip_from_world,
         texel_size: cascade_texel_size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cascade(x: f32) -> Cascade {
+        Cascade {
+            clip_from_world: Mat4::from_translation(Vec3::new(x, 0., 0.)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fixed_far_draws_everything_until_a_map_exists() {
+        let mut state = FixedFarState::default();
+        state.advance(cascade(0.), 4);
+        let frame = state.frame().unwrap();
+        assert_eq!((frame.slices, frame.clear, frame.complete), (1, true, true));
+        // The completed map is sampled as soon as it is drawn.
+        assert_eq!(frame.sampled.clip_from_world, cascade(0.).clip_from_world);
+    }
+
+    #[test]
+    fn fixed_far_spreads_each_map_over_its_frames_and_keeps_sampling_the_last() {
+        let mut state = FixedFarState::default();
+        state.advance(cascade(0.), 4);
+        for phase in 0..4 {
+            state.advance(cascade(0.), 4);
+            let frame = state.frame().unwrap();
+            assert_eq!((frame.phase, frame.slices), (phase, 4));
+            assert_eq!(frame.clear, phase == 0);
+            assert_eq!(frame.complete, phase == 3);
+        }
+        state.advance(cascade(0.), 4);
+        assert_eq!(state.frame().unwrap().phase, 0);
+    }
+
+    #[test]
+    fn fixed_far_finishes_a_map_while_the_light_turns() {
+        let mut state = FixedFarState::default();
+        state.advance(cascade(0.), 3);
+        // The light moves every frame.
+        let mut completed = Vec::new();
+        for frame_index in 1..=6 {
+            state.advance(cascade(frame_index as f32), 3);
+            let frame = state.frame().unwrap();
+            if frame.complete {
+                completed.push(frame.sampled.clip_from_world);
+            }
+            if !frame.complete {
+                // Until the map completes, the previous map is sampled.
+                assert_eq!(
+                    frame.sampled.clip_from_world,
+                    state.front.as_ref().unwrap().clip_from_world
+                );
+            }
+        }
+        // Two maps complete, each with the projection of its first frame.
+        assert_eq!(
+            completed,
+            vec![cascade(1.).clip_from_world, cascade(4.).clip_from_world]
+        );
+    }
+
+    #[test]
+    fn fixed_far_frame_draws_each_entity_in_exactly_one_share() {
+        let frames: Vec<FixedFarFrame> = (0..5)
+            .map(|phase| FixedFarFrame {
+                phase,
+                slices: 5,
+                clear: phase == 0,
+                complete: phase == 4,
+                sampled: Cascade::default(),
+            })
+            .collect();
+        for index in 0..50 {
+            let entity = Entity::from_raw_u32(index).unwrap();
+            assert_eq!(frames.iter().filter(|f| f.draws(entity)).count(), 1);
+        }
     }
 }
