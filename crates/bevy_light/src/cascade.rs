@@ -164,7 +164,7 @@ impl From<CascadeShadowConfigBuilder> for CascadeShadowConfig {
     }
 }
 
-/// Draws the last cascade of a [`DirectionalLight`](crate::DirectionalLight)
+/// Draws the last cascade of a [`DirectionalLight`]
 /// from a fixed region of the world and refreshes it over several frames.
 ///
 /// The cascade covers the sphere at `center` with `radius` instead of
@@ -178,7 +178,7 @@ impl From<CascadeShadowConfigBuilder> for CascadeShadowConfig {
 #[derive(Component, Clone, Debug, Reflect)]
 #[reflect(Component, Debug, Clone)]
 pub struct FixedFarCascade {
-    /// The centre of the region in world space.
+    /// The center of the region in world space.
     pub center: Vec3,
     /// The radius of the region in world units.
     pub radius: f32,
