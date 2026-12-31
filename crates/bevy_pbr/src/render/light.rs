@@ -19,7 +19,7 @@ use bevy_ecs::{
     prelude::*,
     system::{SystemParam, SystemState},
 };
-use bevy_light::cascade::Cascade;
+use bevy_light::cascade::{Cascade, FixedFarCascade, FixedFarFrame};
 use bevy_light::cluster::assign::{calculate_cluster_factors, ClusterableObjectType};
 use bevy_light::SunDisk;
 use bevy_light::{
@@ -129,6 +129,8 @@ pub struct ExtractedDirectionalLight {
     pub occlusion_culling: bool,
     pub sun_disk_angular_size: f32,
     pub sun_disk_intensity: f32,
+    /// The work on each view's [`FixedFarCascade`] this frame.
+    pub fixed_far: EntityHashMap<FixedFarFrame>,
 }
 
 // NOTE: These must match the bit flags in bevy_pbr/src/render/mesh_view_types.wesl!
@@ -398,6 +400,7 @@ pub fn extract_lights(
                 Option<&VolumetricLight>,
                 Has<OcclusionCulling>,
                 Option<&SunDisk>,
+                Option<&FixedFarCascade>,
             ),
             (
                 Without<SpotLight>,
@@ -413,6 +416,7 @@ pub fn extract_lights(
                     Changed<VolumetricLight>,
                     Changed<OcclusionCulling>,
                     Changed<SunDisk>,
+                    Changed<FixedFarCascade>,
                 )>,
             ),
         >,
@@ -752,6 +756,7 @@ pub fn extract_lights(
         volumetric_light,
         occlusion_culling,
         sun_disk,
+        fixed_far,
     ) in &directional_lights
     {
         if !view_visibility.get() {
@@ -768,6 +773,7 @@ pub fn extract_lights(
         // TODO: update in place instead of reinserting.
         let mut extracted_cascades = EntityHashMap::default();
         let mut extracted_frusta = EntityHashMap::default();
+        let mut extracted_fixed_far = EntityHashMap::default();
 
         if directional_light.shadow_maps_enabled {
             // Fetch or create the visible entities set for each cascade.
@@ -794,6 +800,9 @@ pub fn extract_lights(
             for (e, v) in cascades.cascades.iter() {
                 if let Ok(entity) = mapper.get(*e) {
                     extracted_cascades.insert(**entity, v.clone());
+                    if let Some(frame) = fixed_far.and_then(|fixed| fixed.frame(*e)) {
+                        extracted_fixed_far.insert(**entity, frame);
+                    }
                 }
             }
             for (e, v) in frusta.frusta.iter() {
@@ -884,6 +893,7 @@ pub fn extract_lights(
             occlusion_culling,
             sun_disk_angular_size: sun_disk.unwrap_or_default().angular_size,
             sun_disk_intensity: sun_disk.unwrap_or_default().intensity,
+            fixed_far: extracted_fixed_far,
         };
 
         let mut entity_commands = commands
@@ -1048,6 +1058,98 @@ pub enum LightEntity {
     },
 }
 
+/// Copies a completed [`FixedFarCascade`] map into the directional shadow
+/// array after the shadow pass of its view.
+#[derive(Component, Clone)]
+pub struct FixedFarCopy {
+    source: Texture,
+    destination: Texture,
+    layer: u32,
+}
+
+/// The textures of each [`FixedFarCascade`] and the persistent directional
+/// shadow array that keeps its copied map between frames.
+#[derive(Default)]
+pub struct FixedFarTextures {
+    array: Option<(TextureDescriptor<'static>, CachedTexture)>,
+    slots: HashMap<(MainEntity, MainEntity), FixedFarSlot>,
+    used: HashSet<(MainEntity, MainEntity)>,
+}
+
+struct FixedFarSlot {
+    size: u32,
+    textures: [Texture; 2],
+    views: [TextureView; 2],
+    filled: [bool; 2],
+    back: usize,
+    target: Option<(TextureId, u32)>,
+}
+
+impl FixedFarTextures {
+    fn array(&mut self, device: &RenderDevice, descriptor: TextureDescriptor) -> CachedTexture {
+        let descriptor = TextureDescriptor {
+            label: Some("directional_light_shadow_map_texture"),
+            view_formats: &[],
+            ..descriptor
+        };
+        // Starts a new frame of slot use.
+        self.slots.retain(|key, _| self.used.contains(key));
+        self.used.clear();
+        if let Some((current, texture)) = &self.array
+            && *current == descriptor
+        {
+            return texture.clone();
+        }
+        let texture = device.create_texture(&descriptor);
+        let default_view = texture.create_view(&TextureViewDescriptor::default());
+        let cached = CachedTexture {
+            texture,
+            default_view,
+        };
+        self.array = Some((descriptor, cached.clone()));
+        cached
+    }
+
+    fn slot(
+        &mut self,
+        device: &RenderDevice,
+        key: (MainEntity, MainEntity),
+        size: u32,
+    ) -> &mut FixedFarSlot {
+        self.used.insert(key);
+        if self.slots.get(&key).is_some_and(|slot| slot.size != size) {
+            self.slots.remove(&key);
+        }
+        self.slots.entry(key).or_insert_with(|| {
+            let textures = [0, 1].map(|_| {
+                device.create_texture(&TextureDescriptor {
+                    label: Some("fixed_far_cascade_texture"),
+                    size: Extent3d {
+                        width: size,
+                        height: size,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: CORE_3D_SHADOW_MAP_FORMAT,
+                    usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            });
+            let views = [0, 1].map(|i| textures[i].create_view(&TextureViewDescriptor::default()));
+            FixedFarSlot {
+                size,
+                textures,
+                views,
+                filled: [false; 2],
+                back: 0,
+                target: None,
+            }
+        })
+    }
+}
+
 pub fn prepare_lights(
     mut commands: Commands,
     mut texture_cache: ResMut<TextureCache>,
@@ -1075,11 +1177,13 @@ pub fn prepare_lights(
         mut max_rect_lights_warning_emitted,
         mut max_cascades_per_light_warning_emitted,
         mut live_shadow_mapping_lights,
+        mut fixed_far_textures,
     ): (
         Local<bool>,
         Local<bool>,
         Local<bool>,
         Local<HashSet<RetainedViewEntity>>,
+        Local<FixedFarTextures>,
     ),
     (
         mut point_lights,
@@ -1529,7 +1633,7 @@ pub fn prepare_lights(
                 array_layer_count: None,
             });
 
-    let directional_light_depth_texture = texture_cache.get(
+    let directional_light_depth_texture = fixed_far_textures.array(
         &render_device,
         TextureDescriptor {
             size: Extent3d {
@@ -1546,7 +1650,9 @@ pub fn prepare_lights(
             dimension: TextureDimension::D2,
             format: CORE_3D_SHADOW_MAP_FORMAT,
             label: Some("directional_light_shadow_map_texture"),
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST,
             view_formats: &[],
         },
     );
@@ -1944,13 +2050,17 @@ pub fn prepare_lights(
                 light_view_entities.extend((0..iter.len()).map(|_| commands.spawn_empty().id()));
             }
 
+            let cascade_count = iter.len();
+            let fixed_far = light.fixed_far.get(&entity);
             for (cascade_index, (((cascade, frustum), bound), view_light_entity)) in
                 iter.zip(light_view_entities.iter().copied()).enumerate()
             {
+                let fixed_frame = fixed_far.filter(|_| cascade_index + 1 == cascade_count);
+                let sampled = fixed_frame.map_or(cascade, |frame| &frame.sampled);
                 gpu_lights.directional_lights[light_index].cascades[cascade_index] =
                     GpuDirectionalCascade {
-                        clip_from_world: cascade.clip_from_world,
-                        texel_size: cascade.texel_size,
+                        clip_from_world: sampled.clip_from_world,
+                        texel_size: sampled.texel_size,
                         far_bound: *bound,
                     };
 
@@ -1972,13 +2082,56 @@ pub fn prepare_lights(
                 // NOTE: For point and spotlights, we reuse the same depth attachment for all views.
                 // However, for directional lights, we want a new depth attachment for each view,
                 // so that the view is cleared for each view.
-                let depth_attachment = DepthStencilViewAttachment::new(
+                let mut depth_attachment = DepthStencilViewAttachment::new(
                     DepthStencilViews::DepthOnly {
                         depth_view: depth_texture_view.clone(),
                     },
                     Some(0.0),
                     None,
                 );
+                // A fixed far cascade draws into its own textures, and the
+                // completed map is copied into the shadow array.
+                let mut fixed_copy = None;
+                if let Some(frame) = fixed_frame {
+                    let size = directional_light_depth_texture.texture.width();
+                    let key = (*light_main_entity, MainEntity::from(camera_main_entity));
+                    let slot = fixed_far_textures.slot(&render_device, key, size);
+                    depth_attachment = DepthStencilViewAttachment::new(
+                        DepthStencilViews::DepthOnly {
+                            depth_view: slot.views[slot.back].clone(),
+                        },
+                        frame.clear.then_some(0.0),
+                        None,
+                    );
+                    let target = (
+                        directional_light_depth_texture.texture.id(),
+                        directional_depth_texture_array_index,
+                    );
+                    let source = if frame.complete {
+                        Some(slot.back)
+                    } else if slot.target != Some(target) && slot.filled[1 - slot.back] {
+                        Some(1 - slot.back)
+                    } else {
+                        None
+                    };
+                    if let Some(source) = source {
+                        fixed_copy = Some(FixedFarCopy {
+                            source: slot.textures[source].clone(),
+                            destination: directional_light_depth_texture.texture.clone(),
+                            layer: directional_depth_texture_array_index,
+                        });
+                        slot.target = Some(target);
+                    }
+                    if frame.complete {
+                        slot.filled[slot.back] = true;
+                        slot.back = 1 - slot.back;
+                    }
+                }
+                if let Some(copy) = fixed_copy {
+                    commands.entity(view_light_entity).insert(copy);
+                } else {
+                    commands.entity(view_light_entity).remove::<FixedFarCopy>();
+                }
 
                 directional_depth_texture_array_index += 1;
 
@@ -3003,6 +3156,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         Has<SkipGpuPreprocess>,
         Has<NoIndirectDrawing>,
         Option<(&LightEntity, &Frustum)>,
+        Option<&FixedFarCopy>,
     )>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
@@ -3027,6 +3181,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             has_skip_gpu_preprocess,
             has_no_indirect_drawing,
             light_and_frustum,
+            fixed_copy,
         )) = view_light_query.get(view_light_entity)
         else {
             continue;
@@ -3079,6 +3234,26 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             &shadow_render_phases,
             &mut ctx,
         );
+
+        // Copy after the last pass that draws into the map.
+        if let Some(copy) = fixed_copy
+            && IS_LATE == occlusion_culling
+        {
+            ctx.command_encoder().copy_texture_to_texture(
+                copy.source.as_image_copy(),
+                TexelCopyTextureInfo {
+                    texture: &copy.destination,
+                    mip_level: 0,
+                    origin: Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: copy.layer,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                copy.source.size(),
+            );
+        }
     }
 
     time_span.end(ctx.command_encoder());
