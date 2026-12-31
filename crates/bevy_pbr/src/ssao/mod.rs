@@ -15,6 +15,7 @@ use bevy_ecs::{
     world::{FromWorld, World},
 };
 use bevy_image::ToExtents;
+use bevy_math::UVec2;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_render::{
     camera::{ExtractedCamera, TemporalJitter},
@@ -130,6 +131,11 @@ pub struct ScreenSpaceAmbientOcclusion {
     /// This value is used to decide how far behind an object a ray of light needs to be in order
     /// to pass behind it. Any ray closer than that will be occluded.
     pub constant_object_thickness: f32,
+    /// Compute the occlusion at half the viewport resolution in each axis.
+    ///
+    /// The occlusion and denoise passes then cost about a quarter as much, at the price
+    /// of softer occlusion edges. Defaults to `false`.
+    pub half_resolution: bool,
 }
 
 const DEFAULT_SSAO_RADIUS: f32 = 0.5 * 1.457;
@@ -140,6 +146,7 @@ impl Default for ScreenSpaceAmbientOcclusion {
             quality_level: ScreenSpaceAmbientOcclusionQualityLevel::default(),
             radius: DEFAULT_SSAO_RADIUS,
             constant_object_thickness: 0.25,
+            half_resolution: false,
         }
     }
 }
@@ -187,12 +194,13 @@ fn ssao(
         &SsaoPipelineId,
         &SsaoBindGroups,
         &ViewUniformOffset,
+        &ScreenSpaceAmbientOcclusionResources,
     )>,
     pipelines: Res<SsaoPipelines>,
     pipeline_cache: Res<PipelineCache>,
     mut ctx: RenderContext,
 ) {
-    let (camera, pipeline_id, bind_groups, view_uniform_offset) = view.into_inner();
+    let (camera, pipeline_id, bind_groups, view_uniform_offset, resources) = view.into_inner();
 
     let (
         Some(camera_size),
@@ -248,7 +256,11 @@ fn ssao(
             &bind_groups.common_bind_group,
             &[view_uniform_offset.offset],
         );
-        ssao_pass.dispatch_workgroups(camera_size.x.div_ceil(8), camera_size.y.div_ceil(8), 1);
+        ssao_pass.dispatch_workgroups(
+            resources.occlusion_size.x.div_ceil(8),
+            resources.occlusion_size.y.div_ceil(8),
+            1,
+        );
     }
 
     {
@@ -264,8 +276,8 @@ fn ssao(
             &[view_uniform_offset.offset],
         );
         spatial_denoise_pass.dispatch_workgroups(
-            camera_size.x.div_ceil(8),
-            camera_size.y.div_ceil(8),
+            resources.occlusion_size.x.div_ceil(8),
+            resources.occlusion_size.y.div_ceil(8),
             1,
         );
     }
@@ -528,6 +540,7 @@ pub struct ScreenSpaceAmbientOcclusionResources {
     pub screen_space_ambient_occlusion_texture: CachedTexture, // Spatially denoised texture
     depth_differences_texture: CachedTexture,
     settings_buffer: Buffer,
+    occlusion_size: UVec2,
 }
 
 fn prepare_ssao_textures(
@@ -542,6 +555,12 @@ fn prepare_ssao_textures(
             continue;
         };
         let size = physical_viewport_size.to_extents();
+        let occlusion_size = if ssao_settings.half_resolution {
+            (physical_viewport_size + UVec2::ONE) / 2
+        } else {
+            physical_viewport_size
+        };
+        let occlusion_extents = occlusion_size.to_extents();
 
         let preprocessed_depth_texture = texture_cache.get(
             &render_device,
@@ -561,7 +580,7 @@ fn prepare_ssao_textures(
             &render_device,
             TextureDescriptor {
                 label: Some("ssao_noisy_texture"),
-                size,
+                size: occlusion_extents,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -575,7 +594,7 @@ fn prepare_ssao_textures(
             &render_device,
             TextureDescriptor {
                 label: Some("ssao_texture"),
-                size,
+                size: occlusion_extents,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -589,7 +608,7 @@ fn prepare_ssao_textures(
             &render_device,
             TextureDescriptor {
                 label: Some("ssao_depth_differences_texture"),
-                size,
+                size: occlusion_extents,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -621,6 +640,7 @@ fn prepare_ssao_textures(
                 screen_space_ambient_occlusion_texture: ssao_texture,
                 depth_differences_texture,
                 settings_buffer,
+                occlusion_size,
             });
     }
 }

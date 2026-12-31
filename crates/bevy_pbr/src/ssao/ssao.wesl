@@ -47,16 +47,31 @@ fn load_noise(pixel_coordinates: vec2<i32>) -> vec2<f32> {
 }
 
 /// Calculate differences in depth between neighbor pixels (later used by the spatial denoiser pass to preserve object edges)
-fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>) -> f32 {
+fn calculate_neighboring_depth_differences(pixel_coordinates: vec2<i32>, half_resolution: bool) -> f32 {
     // Sample the pixel's depth and 4 depths around it
-    let uv = vec2<f32>(pixel_coordinates) / view.viewport.zw;
-    let depths_upper_left = textureGather(0, preprocessed_depth, point_clamp_sampler, uv);
-    let depths_bottom_right = textureGather(0, preprocessed_depth, point_clamp_sampler, uv, vec2<i32>(1i, 1i));
-    let depth_center = depths_upper_left.y;
-    let depth_left = depths_upper_left.x;
-    let depth_top = depths_upper_left.z;
-    let depth_bottom = depths_bottom_right.x;
-    let depth_right = depths_bottom_right.z;
+    var depth_center: f32;
+    var depth_left: f32;
+    var depth_top: f32;
+    var depth_bottom: f32;
+    var depth_right: f32;
+    if half_resolution {
+        // One occlusion pixel covers 2x2 viewport pixels: read the first depth mip.
+        let last = vec2<i32>(textureDimensions(preprocessed_depth, 1)) - 1i;
+        depth_center = textureLoad(preprocessed_depth, clamp(pixel_coordinates, vec2(0i), last), 1).r;
+        depth_left = textureLoad(preprocessed_depth, clamp(pixel_coordinates - vec2(1i, 0i), vec2(0i), last), 1).r;
+        depth_right = textureLoad(preprocessed_depth, clamp(pixel_coordinates + vec2(1i, 0i), vec2(0i), last), 1).r;
+        depth_top = textureLoad(preprocessed_depth, clamp(pixel_coordinates - vec2(0i, 1i), vec2(0i), last), 1).r;
+        depth_bottom = textureLoad(preprocessed_depth, clamp(pixel_coordinates + vec2(0i, 1i), vec2(0i), last), 1).r;
+    } else {
+        let uv = vec2<f32>(pixel_coordinates) / view.viewport.zw;
+        let depths_upper_left = textureGather(0, preprocessed_depth, point_clamp_sampler, uv);
+        let depths_bottom_right = textureGather(0, preprocessed_depth, point_clamp_sampler, uv, vec2<i32>(1i, 1i));
+        depth_center = depths_upper_left.y;
+        depth_left = depths_upper_left.x;
+        depth_top = depths_upper_left.z;
+        depth_bottom = depths_bottom_right.x;
+        depth_right = depths_bottom_right.z;
+    }
 
     // Calculate the depth differences (large differences represent object edges)
     var edge_info = vec4<f32>(depth_left, depth_right, depth_top, depth_bottom) - depth_center;
@@ -138,14 +153,16 @@ fn ssao(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let samples_per_slice_side = f32(constants::SAMPLES_PER_SLICE_SIDE);
 
     let pixel_coordinates = vec2<i32>(global_id.xy);
-    let uv = (vec2<f32>(pixel_coordinates) + 0.5) / view.viewport.zw;
+    let occlusion_size = vec2<f32>(textureDimensions(ambient_occlusion));
+    let occlusion_scale = view.viewport.zw / occlusion_size;
+    let uv = (vec2<f32>(pixel_coordinates) + 0.5) / occlusion_size;
 
-    var pixel_depth = calculate_neighboring_depth_differences(pixel_coordinates);
+    var pixel_depth = calculate_neighboring_depth_differences(pixel_coordinates, occlusion_scale.x > 1.5);
     pixel_depth += 0.00001; // Avoid depth precision issues
 
     let pixel_position = reconstruct_view_space_position(pixel_depth, uv);
     let normals_size = vec2<f32>(textureDimensions(normals));
-    let uv_normals = (vec2<f32>(pixel_coordinates) + 0.5 + view.viewport.xy) / normals_size;
+    let uv_normals = ((vec2<f32>(pixel_coordinates) + 0.5) * occlusion_scale + view.viewport.xy) / normals_size;
     let pixel_normal = load_normal_view_space(uv_normals);
     let view_vec = normalize(-pixel_position);
 
