@@ -30,7 +30,7 @@ use bevy_math::{Affine3A, Mat4, Vec2, Vec4};
 use bevy_mesh::{Mesh, Mesh3d, MeshAttributeCompressionFlags, MeshVertexBufferLayoutRef};
 use bevy_render::{
     batching::gpu_preprocessing::GpuPreprocessingSupport,
-    camera::{DirtySpecializations, PendingQueues, TemporalJitter},
+    camera::{DirtySpecializationSystems, DirtySpecializations, PendingQueues, TemporalJitter},
     globals::{GlobalsBuffer, GlobalsUniform},
     mesh::{allocator::MeshAllocator, RenderMesh},
     render_asset::{prepare_assets, RenderAssets},
@@ -150,7 +150,12 @@ impl Plugin for PrepassPlugin {
 
         if no_prepass_plugin_loaded {
             render_app
+                .init_resource::<NoPrepassEntities>()
                 .add_systems(ExtractSchedule, extract_camera_previous_view_data)
+                .add_systems(
+                    ExtractSchedule,
+                    extract_no_prepass.in_set(DirtySpecializationSystems::CheckForChanges),
+                )
                 .add_systems(
                     Render,
                     prepare_previous_view_uniforms.in_set(PrepareResources),
@@ -192,6 +197,42 @@ impl Plugin for PrepassPlugin {
 
 #[derive(Resource)]
 struct AnyPrepassPluginLoaded;
+
+/// Leaves a mesh out of the camera's depth, normal and motion vector
+/// prepass. The main pass still draws it, tested against the depth of the
+/// meshes that the prepass drew.
+///
+/// Use this for meshes that cover few pixels: the prepass would draw all of
+/// their vertices a second time for little depth. Effects that read the
+/// prepass, such as SSAO, then see whatever lies behind the mesh. Shadow
+/// maps are unaffected.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct NoPrepass;
+
+/// The render-world set of meshes with [`NoPrepass`].
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct NoPrepassEntities(MainEntityHashSet);
+
+/// Tracks [`NoPrepass`] and requeues the meshes it is added to or removed from.
+pub fn extract_no_prepass(
+    added: Extract<Query<Entity, Added<NoPrepass>>>,
+    mut removed: Extract<RemovedComponents<NoPrepass>>,
+    mut entities: ResMut<NoPrepassEntities>,
+    mut dirty_specializations: ResMut<DirtySpecializations>,
+) {
+    for entity in &added {
+        let entity = MainEntity::from(entity);
+        if entities.insert(entity) {
+            dirty_specializations.changed_renderables.insert(entity);
+        }
+    }
+    for entity in removed.read() {
+        let entity = MainEntity::from(entity);
+        if entities.remove(&entity) {
+            dirty_specializations.changed_renderables.insert(entity);
+        }
+    }
+}
 
 pub fn update_previous_view_data(
     mut commands: Commands,
@@ -1312,6 +1353,7 @@ pub fn queue_prepass_material_meshes(
     mut pending_prepass_mesh_material_queues: ResMut<PendingPrepassMeshMaterialQueues>,
     dirty_specializations: Res<DirtySpecializations>,
     mut mesh_instances_queued_this_iteration_scratch_space: Local<MainEntityHashSet>,
+    no_prepass: Res<NoPrepassEntities>,
 ) {
     for (extracted_view, visible_entities) in &views {
         let (
@@ -1379,6 +1421,9 @@ pub fn queue_prepass_material_meshes(
             &view_pending_prepass_mesh_material_queues.prev_frame,
             &mut mesh_instances_queued_this_iteration_scratch_space,
         ) {
+            if no_prepass.contains(visible_entity) {
+                continue;
+            }
             let Some(&(_, pipeline_id, draw_function)) =
                 view_specialized_material_pipeline_cache.get(visible_entity)
             else {
